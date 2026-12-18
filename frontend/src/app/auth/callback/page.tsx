@@ -17,12 +17,25 @@ export default function AuthCallbackPage() {
     async function handleAuthCallback() {
       try {
         let dest = "/home";
+        let oauthError: string | null = null;
         if (typeof window !== "undefined") {
           const params = new URLSearchParams(window.location.search);
+          const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+          oauthError =
+            params.get("error_description") ||
+            params.get("error") ||
+            hashParams.get("error_description") ||
+            hashParams.get("error");
           const red = params.get("redirect");
           if (red && red.startsWith("/") && !red.startsWith("//")) {
             dest = red;
           }
+        }
+
+        if (oauthError) {
+          setErrorMsg(oauthError);
+          setTimeout(() => router.replace("/login"), 2500);
+          return;
         }
 
         if (isSupabaseConfigured()) {
@@ -41,7 +54,7 @@ export default function AuthCallbackPage() {
         }
 
         setTimeout(() => {
-          router.replace(dest);
+          router.replace("/login");
         }, 1200);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : "Authentication callback failed.";
@@ -57,7 +70,7 @@ export default function AuthCallbackPage() {
     <div
       style={{
         minHeight: "100vh",
-        background: "#040506",
+        background: "#fff7e8",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
@@ -66,10 +79,10 @@ export default function AuthCallbackPage() {
         fontFamily: "'Inter', sans-serif",
       }}
     >
-      <div style={{ position: "relative", width: "40px", height: "40px", display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <AnvixIcon size={32} />
+      <div style={{ position: "relative", width: "44px", height: "44px", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <AnvixIcon size={34} />
       </div>
-      <p style={{ color: "#ffffff", fontSize: "14px", fontWeight: 500 }}>
+      <p style={{ color: errorMsg ? "#dc2626" : "#1d1b2e", fontSize: "14px", fontWeight: 700 }}>
         {errorMsg ? `Authentication issue: ${errorMsg}` : "Completing authentication..."}
       </p>
     </div>
