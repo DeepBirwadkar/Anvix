@@ -1,0 +1,17 @@
+fastapi==0.111.*
+uvicorn[standard]
+pydantic==2.*
+pydantic-settings
+passlib
+supabase
+pytesseract==0.3.13
+pypdf
+pillow
+python-multipart
+httpx
+python-docx
+python-pptx
+openpyxl
+youtube-transcript-api
+pandas
+pytest

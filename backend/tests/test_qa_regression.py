@@ -1,0 +1,307 @@
+import base64
+import hmac
+import hashlib
+import io
+import json
+import pytest
+from fastapi.testclient import TestClient
+from main import app
+from conftest import auth_headers
+
+client = TestClient(app)
+
+
+def test_document_upload_resilience():
+    sample_content = b"Operating Systems Deadlock conditions: Mutual exclusion, hold and wait, no preemption, circular wait."
+    files = {"file": ("OS_Test.txt", io.BytesIO(sample_content), "text/plain")}
+    data = {"subject": "OS"}
+
+    upload_res = client.post("/api/docs/upload", files=files, data=data, headers=auth_headers("qa-student-01"))
+    assert upload_res.status_code == 200
+    res_data = upload_res.json()
+    assert res_data["success"] is True
+    doc_id = res_data["document"]["id"]
+    assert doc_id is not None
+    assert res_data["document"]["chunk_count"] >= 1
+
+    # Summary access with matching JWT identity
+    sum_res = client.post(
+        "/api/docs/summarize",
+        json={"doc_id": doc_id, "length": "balanced", "provider": "auto"},
+        headers=auth_headers("qa-student-01"),
+    )
+    assert sum_res.status_code == 200
+    assert "summary" in sum_res.json()
+
+    # Unauthorized user access rejection
+    unauth_sum = client.post(
+        "/api/docs/summarize",
+        json={"doc_id": doc_id, "length": "balanced", "provider": "auto"},
+        headers=auth_headers("attacker-student"),
+    )
+    assert unauth_sum.status_code == 403
+
+
+def test_auth_login_password_bypass_regression():
+    # Attempt to log in to existing user with wrong password while providing their user id
+    login_res = client.post("/api/user/login", json={
+        "email": "deep@anvix.ai",
+        "password": "wrong-password-attempt",
+        "id": "052d8a9b-6057-5d07-82e4-15adf1dc02b7"
+    })
+    assert login_res.status_code == 401
+    assert "Invalid email or password" in login_res.json()["detail"]
+
+    # Attempt to create an arbitrary account on /login using unverified req.id
+    spoof_res = client.post("/api/user/login", json={
+        "email": "new-victim@anvix.ai",
+        "password": "anything123",
+        "id": "052d8a9b-6057-5d07-82e4-15adf1dc02b7"
+    })
+    assert spoof_res.status_code == 401
+
+
+def test_memory_clear_scoping_regression():
+    h_alpha = auth_headers("user-alpha", "alpha@anvix.ai")
+    h_beta = auth_headers("user-beta", "beta@anvix.ai")
+
+    client.post("/api/memory/add", json={"topic": "Compilers", "content": "Lexical analysis produces tokens."}, headers=h_alpha)
+    client.post("/api/memory/add", json={"topic": "Networks", "content": "TCP uses three-way handshake."}, headers=h_beta)
+
+    # Unauthenticated clear attempt must fail
+    res_unauth = client.delete("/api/memory/")
+    assert res_unauth.status_code == 401
+
+    # User 1 clears their memories
+    res_user1 = client.delete("/api/memory/", headers=h_alpha)
+    assert res_user1.status_code == 200
+    assert res_user1.json()["status"] == "cleared"
+
+    # User 2's memory must still exist intact
+    list_user2 = client.get("/api/memory/list", headers=h_beta)
+    assert list_user2.status_code == 200
+    assert list_user2.json()["count"] >= 1
+    assert "createdAt" in list_user2.json()["memories"][0]
+
+
+def test_scenario_ownership_regression():
+    h_alice = auth_headers("student-alice")
+    h_eve = auth_headers("attacker-eve")
+
+    create_res = client.post(
+        "/api/scenario/create",
+        json={"title": "Database Crash Recovery", "difficulty": "Hard"},
+        headers=h_alice,
+    )
+    assert create_res.status_code == 200
+    scenario_id = create_res.json()["id"]
+
+    # Attacker cannot read or delete Alice's scenario
+    assert client.get(f"/api/scenario/{scenario_id}", headers=h_eve).status_code == 403
+    assert client.delete(f"/api/scenario/{scenario_id}", headers=h_eve).status_code == 403
+
+    # Alice can delete her own scenario
+    del_alice = client.delete(f"/api/scenario/{scenario_id}", headers=h_alice)
+    assert del_alice.status_code == 200
+
+
+def test_whiteboard_ownership_regression():
+    h_charlie = auth_headers("student-charlie")
+    h_dave = auth_headers("attacker-dave")
+
+    save_res = client.post(
+        "/api/whiteboard/save",
+        json={
+            "title": "Logic Gate Schematic",
+            "canvas_data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        },
+        headers=h_charlie,
+    )
+    assert save_res.status_code == 200
+    wb_id = save_res.json()["id"]
+
+    assert client.delete(f"/api/whiteboard/{wb_id}", headers=h_dave).status_code == 403
+    assert client.delete(f"/api/whiteboard/{wb_id}", headers=h_charlie).status_code == 200
+
+
+def test_evaluate_diagnostic_user_id_regression():
+    h_eva = auth_headers("student-eva")
+    eval_res = client.post(
+        "/api/evaluate/run",
+        json={"topic": "Cache Coherence", "num_questions": 3},
+        headers=h_eva,
+    )
+    assert eval_res.status_code == 200
+
+    hist_res = client.get("/api/evaluate/history", headers=h_eva)
+    assert hist_res.status_code == 200
+    assert hist_res.json()["count"] >= 1
+    assert any(h["topic"] == "Cache Coherence" for h in hist_res.json()["history"])
+
+
+def test_jwt_tampered_and_anon_key_forged_rejected():
+    from app.middleware.auth import decode_token
+    from app.config import settings
+
+    tampered_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhdHRhY2tlciIsImVtYWlsIjoidmljdGltQGFudml4LmFpIn0.invalid_signature_here"
+    assert not decode_token(tampered_token)
+
+    # Forged token signed with public supabase_anon_key must also be rejected
+    anon_key = settings.supabase_anon_key or "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.public_anon_key_payload_0123456789"
+    hdr = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()).decode().rstrip("=")
+    bdy = base64.urlsafe_b64encode(json.dumps({"sub": "victim-uuid", "exp": 9999999999}).encode()).decode().rstrip("=")
+    sig = base64.urlsafe_b64encode(hmac.new(anon_key.encode(), f"{hdr}.{bdy}".encode(), hashlib.sha256).digest()).decode().rstrip("=")
+    forged_anon_jwt = f"{hdr}.{bdy}.{sig}"
+    assert not decode_token(forged_anon_jwt)
+
+    # Both tampered and spoofed X-User-Id without valid JWT must return 401
+    assert client.get("/api/billing/status", headers={"Authorization": f"Bearer {tampered_token}"}).status_code == 401
+    assert client.get("/api/billing/status", headers={"X-User-Id": "victim-uuid"}).status_code == 401
+
+
+def test_docs_idor_anonymous_rejected():
+    content = b"Confidential exam notes for student-private."
+    files = {"file": ("private_notes.txt", io.BytesIO(content), "text/plain")}
+    upload_res = client.post("/api/docs/upload", files=files, data={"subject": "CS"}, headers=auth_headers("student-private"))
+    doc_id = upload_res.json()["document"]["id"]
+
+    # Unauthenticated caller must be rejected with 401
+    assert client.get(f"/api/docs/{doc_id}").status_code == 401
+    assert client.delete(f"/api/docs/{doc_id}").status_code == 401
+
+
+def test_signup_duplicate_email_rejected():
+    res = client.post("/api/user/signup", json={
+        "email": "deep@anvix.ai",
+        "password": "somepassword123",
+        "name": "Attacker Impersonator"
+    })
+    assert res.status_code in (400, 409)
+    assert "already exists" in res.json()["detail"].lower()
+
+
+def test_exam_readiness_prd_scoring():
+    from app.engines import learning_twin
+    learning_twin.record_learning_signal(
+        user_id="test-scoring-student",
+        topic="Dynamic Programming",
+        activity_type="quiz",
+        score=90.0,
+        subject="Algorithms"
+    )
+
+    overview = learning_twin.get_learner_overview("test-scoring-student")
+    assert overview["has_data"] is True
+    readiness = overview["exam_readiness"]
+    assert "score_pct" in readiness
+    assert readiness["confidence_band"] in ("Highly Ready", "Ready", "Partially Ready", "Not Ready")
+    assert "components" in readiness
+    assert "topic_mastery_pct" in readiness["components"]
+    assert "recent_practice_pct" in readiness["components"]
+    assert "consistency_pct" in readiness["components"]
+
+
+def test_memory_revision_schedule_endpoint():
+    res = client.get("/api/memory/revision-schedule", headers=auth_headers("test-scoring-student"))
+    assert res.status_code == 200
+    data = res.json()
+    assert "due_today" in data
+    assert "overdue" in data
+    assert "due_this_week" in data
+    assert "mastered" in data
+
+
+def test_billing_dev_endpoints_production_guard(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    h = auth_headers("test-user")
+    sim_res = client.post("/api/billing/dev-simulate-pro", json={"plan": "pro"}, headers=h)
+    assert sim_res.status_code == 403
+
+    toggle_res = client.post("/api/billing/toggle-plan", json={"is_pro": True}, headers=h)
+    assert toggle_res.status_code == 403
+
+
+def test_whiteboard_teach_and_ocr_review():
+    h = auth_headers("wb-teach-student")
+    teach_res = client.post(
+        "/api/whiteboard/teach",
+        json={"prompt": "Plot quadratic parabola y = x^2 - 4x + 3", "depth": "new"},
+        headers=h,
+    )
+    assert teach_res.status_code == 200
+    body = teach_res.json()
+    assert body["success"] is True
+    lesson = body["lesson"]
+    assert len(lesson["steps"]) >= 1
+    assert len(lesson["draw_commands"]) >= 3
+
+    review_res = client.post(
+        "/api/whiteboard/review",
+        json={
+            "image_base64": "data:image/png;base64,iVBORw0KGgo=",
+            "cropped_image_base64": "data:image/png;base64,iVBORw0KGgo=",
+            "region_hint": "Circled step 2",
+            "mode": "ocr",
+            "depth": "revision",
+        },
+        headers=h,
+    )
+    assert review_res.status_code == 200
+    assert review_res.json()["success"] is True
+
+    cpu_res = client.post(
+        "/api/whiteboard/teach",
+        json={"prompt": "draw cpu architecture diagram", "depth": "normal"},
+        headers=h,
+    )
+    assert cpu_res.status_code == 200
+    cpu_lesson = cpu_res.json()["lesson"]
+    assert any(
+        cmd.get("type") == "text" and "ALU" in (cmd.get("text") or "")
+        for cmd in cpu_lesson.get("draw_commands", [])
+    )
+
+
+def test_user_byok_api_keys_isolation():
+    assert client.get("/api/user/api-keys").status_code == 401
+
+    h_a = auth_headers("byok-user-a")
+    h_b = auth_headers("byok-user-b")
+
+    bad_url = client.put(
+        "/api/user/api-keys",
+        json={"custom_base_url": "http://169.254.169.254/latest"},
+        headers=h_a,
+    )
+    assert bad_url.status_code == 400
+
+    save_res = client.put(
+        "/api/user/api-keys",
+        json={
+            "preferred_provider": "custom",
+            "groq_api_key": "gsk_secret_alpha_9999",
+            "custom_base_url": "https://openrouter.ai/api/v1",
+            "custom_api_key": "or_key_user_a_4321",
+            "custom_model": "google/gemini-2.0-flash-001",
+        },
+        headers=h_a,
+    )
+    assert save_res.status_code == 200
+    cfg_a = save_res.json()["config"]
+    assert cfg_a["groq_configured"] is True
+    assert cfg_a["groq_preview"] == "gsk_••••9999"
+    assert "alpha" not in str(cfg_a)
+    assert cfg_a["custom_preview"] == "or_k••••4321"
+    assert cfg_a["preferred_provider"] == "custom"
+
+    # Isolation: User B must not see User A's keys
+    get_b = client.get("/api/user/api-keys", headers=h_b)
+    assert get_b.status_code == 200
+    cfg_b = get_b.json()
+    assert cfg_b["using_custom_keys"] is False
+    assert cfg_b["groq_preview"] == ""
+
+    del_a = client.delete("/api/user/api-keys", headers=h_a)
+    assert del_a.status_code == 200
+    assert del_a.json()["config"]["using_custom_keys"] is False
+

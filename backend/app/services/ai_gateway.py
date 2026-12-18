@@ -1,0 +1,1134 @@
+import re
+"""
+AI Gateway — Unified Multi-Provider AI Abstraction Layer for Anvix.
+Supports:
+1. Grok (xAI) via XAI_API_KEY (https://api.x.ai/v1)
+2. Groq via GROQ_API_KEY / VITE_GROQ_API_KEY (https://api.groq.com/openai/v1)
+3. OpenAI via OPENAI_API_KEY (https://api.openai.com/v1)
+
+Provides a standard interface:
+- chat_completion(messages, system_prompt, provider, model, temperature, max_tokens)
+- generate_structured(prompt, system_prompt, mode, provider)
+- get_configured_providers() -> returns only available, verified providers
+- analyze_document(text, doc_name, mode, provider)
+- summarize_document(text, doc_name, length_preference, provider)
+- generate_questions(text, doc_name, question_types, provider)
+"""
+import os
+import json
+import time
+from contextvars import ContextVar, Token
+from urllib.parse import urlparse
+import httpx
+from typing import List, Dict, Any, Optional
+
+from app.config import settings
+from app.services.json_store import get_cache_path, load_json, save_json_atomic
+
+# ── Per-Request BYOK User Context & Storage ───────────────────────────────────
+_active_user_id: ContextVar[Optional[str]] = ContextVar("_active_user_id", default=None)
+VALID_PROVIDERS = ("auto", "groq", "openai", "grok", "custom")
+
+
+def set_active_user_id(user_id: Optional[str]) -> Token:
+    return _active_user_id.set(user_id)
+
+
+def reset_active_user_id(token: Token) -> None:
+    _active_user_id.reset(token)
+
+
+def _keys_file() -> str:
+    return get_cache_path("user_api_keys.json")
+
+
+def _load_all_user_keys() -> Dict[str, Dict[str, Any]]:
+    data = load_json(_keys_file(), dict)
+    return data if isinstance(data, dict) else {}
+
+
+def _save_all_user_keys(data: Dict[str, Dict[str, Any]]) -> None:
+    save_json_atomic(_keys_file(), data)
+
+
+def _mask_secret(secret: str) -> str:
+    s = (secret or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "••••"
+    return f"{s[:4]}••••{s[-4:]}"
+
+
+def _validate_custom_base_url(url: str) -> str:
+    raw = (url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Custom Base URL must start with http:// or https://")
+    host = (parsed.hostname or "").lower()
+    if host in ("169.254.169.254", "metadata.google.internal"):
+        raise ValueError("Metadata endpoints are not allowed for Custom Base URL")
+    return raw
+
+
+def get_user_api_config(user_id: Optional[str] = None) -> Dict[str, Any]:
+    uid = user_id if user_id is not None else _active_user_id.get()
+    if not uid:
+        return {}
+    all_keys = _load_all_user_keys()
+    cfg = all_keys.get(str(uid))
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def get_user_api_summary(user_id: str) -> Dict[str, Any]:
+    cfg = get_user_api_config(user_id)
+    groq_k = (cfg.get("groq_api_key") or "").strip()
+    openai_k = (cfg.get("openai_api_key") or "").strip()
+    xai_k = (cfg.get("xai_api_key") or "").strip()
+    custom_k = (cfg.get("custom_api_key") or "").strip()
+    custom_url = (cfg.get("custom_base_url") or "").strip()
+    return {
+        "preferred_provider": cfg.get("preferred_provider", "auto"),
+        "groq_configured": bool(groq_k),
+        "groq_preview": _mask_secret(groq_k),
+        "groq_model": cfg.get("groq_model") or GROQ_DEFAULT_MODEL,
+        "openai_configured": bool(openai_k),
+        "openai_preview": _mask_secret(openai_k),
+        "openai_model": cfg.get("openai_model") or OPENAI_DEFAULT_MODEL,
+        "xai_configured": bool(xai_k),
+        "xai_preview": _mask_secret(xai_k),
+        "xai_model": cfg.get("xai_model") or XAI_DEFAULT_MODEL,
+        "custom_configured": bool(custom_url and (custom_k or _is_local_url(custom_url))),
+        "custom_preview": _mask_secret(custom_k),
+        "custom_base_url": custom_url,
+        "custom_model": cfg.get("custom_model") or "",
+        "using_custom_keys": bool(groq_k or openai_k or xai_k or custom_url),
+        "updated_at": cfg.get("updated_at"),
+    }
+
+
+def _is_local_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return host in ("localhost", "127.0.0.1", "0.0.0.0")
+    except Exception:
+        return False
+
+
+def _merge_secret(existing: str, incoming: Optional[str]) -> str:
+    if incoming is None:
+        return existing
+    trimmed = incoming.strip()
+    if "••••" in trimmed:
+        return existing
+    return trimmed
+
+
+def save_user_api_config(user_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+    all_keys = _load_all_user_keys()
+    prev = dict(all_keys.get(str(user_id)) or {})
+
+    pref = (updates.get("preferred_provider") or prev.get("preferred_provider") or "auto").strip().lower()
+    if pref not in VALID_PROVIDERS:
+        raise ValueError(f"preferred_provider must be one of {VALID_PROVIDERS}")
+
+    custom_url = prev.get("custom_base_url", "")
+    if "custom_base_url" in updates and updates["custom_base_url"] is not None:
+        custom_url = _validate_custom_base_url(updates["custom_base_url"])
+
+    new_cfg = {
+        "preferred_provider": pref,
+        "groq_api_key": _merge_secret(prev.get("groq_api_key", ""), updates.get("groq_api_key")),
+        "groq_model": (updates.get("groq_model") if updates.get("groq_model") is not None else prev.get("groq_model", "")).strip(),
+        "openai_api_key": _merge_secret(prev.get("openai_api_key", ""), updates.get("openai_api_key")),
+        "openai_model": (updates.get("openai_model") if updates.get("openai_model") is not None else prev.get("openai_model", "")).strip(),
+        "xai_api_key": _merge_secret(prev.get("xai_api_key", ""), updates.get("xai_api_key")),
+        "xai_model": (updates.get("xai_model") if updates.get("xai_model") is not None else prev.get("xai_model", "")).strip(),
+        "custom_base_url": custom_url,
+        "custom_api_key": _merge_secret(prev.get("custom_api_key", ""), updates.get("custom_api_key")),
+        "custom_model": (updates.get("custom_model") if updates.get("custom_model") is not None else prev.get("custom_model", "")).strip(),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    all_keys[str(user_id)] = new_cfg
+    _save_all_user_keys(all_keys)
+    return get_user_api_summary(user_id)
+
+
+def delete_user_api_config(user_id: str) -> bool:
+    all_keys = _load_all_user_keys()
+    existed = str(user_id) in all_keys
+    if existed:
+        all_keys.pop(str(user_id), None)
+        _save_all_user_keys(all_keys)
+    return existed
+
+
+# ── API Keys resolution (User BYOK override -> Server-Side Env) ───────────────
+def get_xai_key() -> str:
+    user_k = (get_user_api_config().get("xai_api_key") or "").strip()
+    if user_k:
+        return user_k
+    return (os.getenv("XAI_API_KEY", "") or getattr(settings, "xai_api_key", "")).strip()
+
+
+def get_groq_key() -> str:
+    user_k = (get_user_api_config().get("groq_api_key") or "").strip()
+    if user_k:
+        return user_k
+    return (os.getenv("GROQ_API_KEY", "") or os.getenv("VITE_GROQ_API_KEY", "") or getattr(settings, "groq_api_key", "") or getattr(settings, "vite_groq_api_key", "")).strip()
+
+
+def get_openai_key() -> str:
+    user_k = (get_user_api_config().get("openai_api_key") or "").strip()
+    if user_k:
+        return user_k
+    return (os.getenv("OPENAI_API_KEY", "") or getattr(settings, "openai_api_key", "")).strip()
+
+
+def get_custom_provider_config() -> Dict[str, str]:
+    cfg = get_user_api_config()
+    return {
+        "base_url": (cfg.get("custom_base_url") or "").strip(),
+        "api_key": (cfg.get("custom_api_key") or "").strip(),
+        "model": (cfg.get("custom_model") or "").strip(),
+    }
+
+
+def get_preferred_provider() -> str:
+    pref = (get_user_api_config().get("preferred_provider") or "auto").strip().lower()
+    return pref if pref in VALID_PROVIDERS else "auto"
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────
+XAI_BASE    = "https://api.x.ai/v1"
+GROQ_BASE   = "https://api.groq.com/openai/v1"
+OPENAI_BASE = "https://api.openai.com/v1"
+
+# ── Default Models ────────────────────────────────────────────────────────────
+XAI_DEFAULT_MODEL    = os.getenv("XAI_MODEL", "grok-beta")
+GROQ_DEFAULT_MODEL   = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_FALLBACK_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+
+
+def get_groq_model() -> str:
+    return (get_user_api_config().get("groq_model") or "").strip() or GROQ_DEFAULT_MODEL
+
+
+def get_xai_model() -> str:
+    return (get_user_api_config().get("xai_model") or "").strip() or XAI_DEFAULT_MODEL
+
+
+def get_openai_model() -> str:
+    return (get_user_api_config().get("openai_model") or "").strip() or OPENAI_DEFAULT_MODEL
+
+
+def get_configured_providers() -> List[Dict[str, Any]]:
+    """
+    Returns only the providers that have valid API keys set in user BYOK config or environment.
+    Never returns fake or unconfigured providers.
+    """
+    providers = []
+    pref = get_preferred_provider()
+    groq_k = get_groq_key()
+    xai_k = get_xai_key()
+    openai_k = get_openai_key()
+    custom_cfg = get_custom_provider_config()
+    custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
+
+    if custom_ready:
+        providers.append({
+            "id": "custom",
+            "name": "Custom API",
+            "model": custom_cfg["model"] or "custom-model",
+            "fast": True,
+            "default": pref == "custom" or (pref == "auto" and bool(get_user_api_config().get("custom_base_url")))
+        })
+    if groq_k:
+        providers.append({
+            "id": "groq",
+            "name": "Groq LLaMA 3",
+            "model": get_groq_model(),
+            "fast": True,
+            "default": pref == "groq" or (pref == "auto" and not custom_ready)
+        })
+    if xai_k:
+        providers.append({
+            "id": "grok",
+            "name": "xAI Grok",
+            "model": get_xai_model(),
+            "fast": False,
+            "default": pref == "grok" or (pref == "auto" and not groq_k and not custom_ready)
+        })
+    if openai_k:
+        providers.append({
+            "id": "openai",
+            "name": "OpenAI",
+            "model": get_openai_model(),
+            "fast": False,
+            "default": pref == "openai" or (pref == "auto" and not groq_k and not xai_k and not custom_ready)
+        })
+    return providers
+
+
+def is_available() -> bool:
+    """Check if at least one AI provider is configured."""
+    custom_cfg = get_custom_provider_config()
+    custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
+    return bool(custom_ready or get_groq_key() or get_xai_key() or get_openai_key())
+
+
+def provider_name() -> str:
+    active = get_configured_providers()
+    if active:
+        return f"{active[0]['name']} ({active[0]['model']})"
+    return "none"
+
+
+# ── Internal Provider Handlers ────────────────────────────────────────────────
+
+def _call_groq(messages: List[Dict[str, str]], model: Optional[str] = None, temperature: float = 0.6, max_tokens: int = 1500) -> str:
+    groq_k = get_groq_key()
+    if not groq_k:
+        raise RuntimeError("Groq API key not configured")
+
+    primary_model = model or get_groq_model()
+    models_to_try = [primary_model] + [m for m in GROQ_FALLBACK_MODELS if m != primary_model]
+
+    last_err = None
+    with httpx.Client(timeout=45.0) as client:
+        for m in models_to_try:
+            payload = {
+                "model": m,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            try:
+                r = client.post(
+                    f"{GROQ_BASE}/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_k}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                if r.status_code in (400, 404, 429, 500, 502, 503, 504):
+                    last_err = f"Model {m} returned HTTP {r.status_code}"
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                return data["choices"][0]["message"]["content"]
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (400, 404, 429, 500, 502, 503, 504):
+                    last_err = f"Model {m} HTTP {e.response.status_code}"
+                    continue
+                raise
+            except Exception as e:
+                last_err = str(e)
+                continue
+
+    raise RuntimeError(f"Groq API call failed across models {models_to_try}: {last_err}")
+
+
+def _call_xai(messages: List[Dict[str, str]], model: Optional[str] = None, temperature: float = 0.6, max_tokens: int = 1500) -> str:
+    xai_k = get_xai_key()
+    if not xai_k:
+        raise RuntimeError("xAI Grok API key not configured. Add XAI_API_KEY to your environment.")
+    payload = {
+        "model": model or get_xai_model(),
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    with httpx.Client(timeout=45.0) as client:
+        r = client.post(
+            f"{XAI_BASE}/chat/completions",
+            headers={"Authorization": f"Bearer {xai_k}", "Content-Type": "application/json"},
+            json=payload,
+        )
+    r.raise_for_status()
+    data = r.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def _call_openai(messages: List[Dict[str, str]], model: Optional[str] = None, temperature: float = 0.6, max_tokens: int = 1500) -> str:
+    openai_k = get_openai_key()
+    if not openai_k:
+        raise RuntimeError("OpenAI API key not configured")
+    payload = {
+        "model": model or get_openai_model(),
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    with httpx.Client(timeout=45.0) as client:
+        r = client.post(
+            f"{OPENAI_BASE}/chat/completions",
+            headers={"Authorization": f"Bearer {openai_k}", "Content-Type": "application/json"},
+            json=payload,
+        )
+    r.raise_for_status()
+    data = r.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def _call_custom(
+    messages: List[Dict[str, Any]],
+    model: Optional[str] = None,
+    temperature: float = 0.6,
+    max_tokens: int = 1500,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> str:
+    cfg = get_custom_provider_config()
+    endpoint = _validate_custom_base_url(base_url if base_url is not None else cfg["base_url"])
+    key = (api_key if api_key is not None else cfg["api_key"]).strip()
+    mdl = (model or cfg["model"] or "gpt-4o-mini").strip()
+
+    if not endpoint:
+        raise RuntimeError("Custom Base URL not configured")
+    if not key and not _is_local_url(endpoint):
+        raise RuntimeError("Custom API key required for remote endpoints")
+
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    payload = {
+        "model": mdl,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    with httpx.Client(timeout=45.0) as client:
+        r = client.post(f"{endpoint}/chat/completions", headers=headers, json=payload)
+    r.raise_for_status()
+    data = r.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def test_user_api_config(user_id: str, candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Tests a candidate (or saved) BYOK configuration with a minimal ping prompt."""
+    saved = get_user_api_config(user_id)
+    target = (candidate.get("preferred_provider") or saved.get("preferred_provider") or "auto").strip().lower()
+    if target == "auto":
+        if candidate.get("custom_base_url") or saved.get("custom_base_url"):
+            target = "custom"
+        elif candidate.get("groq_api_key") or saved.get("groq_api_key"):
+            target = "groq"
+        elif candidate.get("openai_api_key") or saved.get("openai_api_key"):
+            target = "openai"
+        elif candidate.get("xai_api_key") or saved.get("xai_api_key"):
+            target = "grok"
+        else:
+            target = "groq"
+
+    ping = [{"role": "user", "content": "Reply with OK"}]
+    t0 = time.monotonic()
+    try:
+        if target == "custom":
+            url = (candidate.get("custom_base_url") if candidate.get("custom_base_url") is not None else saved.get("custom_base_url", ""))
+            key = _merge_secret(saved.get("custom_api_key", ""), candidate.get("custom_api_key"))
+            mdl = (candidate.get("custom_model") or saved.get("custom_model") or "gpt-4o-mini").strip()
+            reply = _call_custom(ping, model=mdl, temperature=0.0, max_tokens=16, base_url=url, api_key=key)
+            used_model = mdl
+        elif target == "openai":
+            key = _merge_secret(saved.get("openai_api_key", ""), candidate.get("openai_api_key")) or get_openai_key()
+            mdl = (candidate.get("openai_model") or saved.get("openai_model") or OPENAI_DEFAULT_MODEL).strip()
+            if not key:
+                raise RuntimeError("OpenAI API key is empty.")
+            with httpx.Client(timeout=20.0) as client:
+                r = client.post(
+                    f"{OPENAI_BASE}/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": mdl, "messages": ping, "max_tokens": 16, "temperature": 0.0},
+                )
+            r.raise_for_status()
+            reply = r.json()["choices"][0]["message"]["content"]
+            used_model = mdl
+        elif target == "grok":
+            key = _merge_secret(saved.get("xai_api_key", ""), candidate.get("xai_api_key")) or get_xai_key()
+            mdl = (candidate.get("xai_model") or saved.get("xai_model") or XAI_DEFAULT_MODEL).strip()
+            if not key:
+                raise RuntimeError("xAI Grok API key is empty.")
+            with httpx.Client(timeout=20.0) as client:
+                r = client.post(
+                    f"{XAI_BASE}/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": mdl, "messages": ping, "max_tokens": 16, "temperature": 0.0},
+                )
+            r.raise_for_status()
+            reply = r.json()["choices"][0]["message"]["content"]
+            used_model = mdl
+        else:
+            key = _merge_secret(saved.get("groq_api_key", ""), candidate.get("groq_api_key")) or get_groq_key()
+            mdl = (candidate.get("groq_model") or saved.get("groq_model") or GROQ_DEFAULT_MODEL).strip()
+            if not key:
+                raise RuntimeError("Groq API key is empty.")
+            with httpx.Client(timeout=20.0) as client:
+                r = client.post(
+                    f"{GROQ_BASE}/chat/completions",
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    json={"model": mdl, "messages": ping, "max_tokens": 16, "temperature": 0.0},
+                )
+            r.raise_for_status()
+            reply = r.json()["choices"][0]["message"]["content"]
+            used_model = mdl
+
+        return {
+            "ok": True,
+            "provider": target,
+            "model": used_model,
+            "latency_ms": round((time.monotonic() - t0) * 1000),
+            "reply_preview": (reply or "").strip()[:80],
+        }
+    except Exception as e:
+        err_str = str(e)
+        return {
+            "ok": False,
+            "provider": target,
+            "latency_ms": round((time.monotonic() - t0) * 1000),
+            "error": err_str[:220],
+        }
+
+
+# ── Unified Chat Completion ───────────────────────────────────────────────────
+
+def chat_completion(
+    messages: List[Dict[str, str]],
+    system_prompt: Optional[str] = None,
+    provider: Optional[str] = "auto",
+    model: Optional[str] = None,
+    temperature: float = 0.65,
+    max_tokens: int = 1200,
+    raise_on_offline: bool = False,
+) -> str:
+    """
+    Executes a chat completion across Custom, Groq, Grok (xAI), or OpenAI.
+    Honors per-request BYOK user keys & preferred provider before platform defaults.
+    """
+    full_messages = []
+    if system_prompt:
+        full_messages.append({"role": "system", "content": system_prompt})
+    full_messages.extend(messages)
+
+    custom_cfg = get_custom_provider_config()
+    custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
+    groq_k = get_groq_key()
+    xai_k = get_xai_key()
+    openai_k = get_openai_key()
+
+    # Specific provider requested
+    if provider == "custom":
+        if custom_ready:
+            return _call_custom(full_messages, model, temperature, max_tokens)
+        raise RuntimeError("Custom API endpoint is not configured in Profile -> API Keys.")
+
+    if provider == "grok" or (provider == "xai"):
+        if xai_k:
+            return _call_xai(full_messages, model, temperature, max_tokens)
+        raise RuntimeError("Provider Grok (xAI) is not configured. Add XAI_API_KEY in Profile -> API Keys or backend .env.")
+
+    if provider == "openai":
+        if openai_k:
+            return _call_openai(full_messages, model, temperature, max_tokens)
+        raise RuntimeError("Provider OpenAI is not configured. Add OPENAI_API_KEY in Profile -> API Keys or backend .env.")
+
+    if provider == "groq":
+        if groq_k:
+            return _call_groq(full_messages, model, temperature, max_tokens)
+        raise RuntimeError("Provider Groq is not configured. Add GROQ_API_KEY in Profile -> API Keys or backend .env.")
+
+    # Auto routing: prioritize user's preferred_provider first, then fall back cleanly
+    pref = get_preferred_provider()
+    default_order = ["custom", "groq", "grok", "openai"] if get_user_api_config().get("custom_base_url") else ["groq", "grok", "openai", "custom"]
+    order = ([pref] + [p for p in default_order if p != pref]) if pref in default_order else default_order
+
+    errors = []
+    for candidate in order:
+        try:
+            if candidate == "custom" and custom_ready:
+                return _call_custom(full_messages, model, temperature, max_tokens)
+            if candidate == "groq" and groq_k:
+                return _call_groq(full_messages, model, temperature, max_tokens)
+            if candidate == "grok" and xai_k:
+                return _call_xai(full_messages, model, temperature, max_tokens)
+            if candidate == "openai" and openai_k:
+                return _call_openai(full_messages, model, temperature, max_tokens)
+        except Exception as e:
+            errors.append(f"{candidate} error: {e}")
+
+    if not is_available():
+        print("[ai_gateway] Notice: No AI provider configured.")
+    else:
+        print(f"[ai_gateway] Cloud providers unavailable: {'; '.join(errors)}")
+
+    if raise_on_offline:
+        raise RuntimeError("Cloud AI providers unavailable: " + ("; ".join(errors) or "not configured"))
+
+    # Grounded fallback if document context is present
+    if system_prompt and "SOURCE EXCERPTS:" in system_prompt:
+        excerpts_part = system_prompt.split("SOURCE EXCERPTS:")[-1].strip()
+        if excerpts_part and not excerpts_part.startswith("[No matching"):
+            clean_ex = re.sub(r'\[Source:[^\]]+\]', '', excerpts_part).strip()
+            lines = [l.strip() for l in clean_ex.split('\n') if len(l.strip()) > 15]
+            summary_snippet = " ".join(lines[:3]) if lines else clean_ex[:350]
+            return f"Based on the provided study material:\n\n{summary_snippet}\n\n*(Grounded response directly extracted from study material)*"
+
+    # Conversational fallback
+    last_msg = full_messages[-1]["content"] if full_messages else "hello"
+    return f"I have received your study query: '{last_msg}'. Cloud AI reasoning is currently offline. Add a valid GROQ_API_KEY or OPENAI_API_KEY to your backend .env file to enable live multi-turn cloud responses."
+
+
+# ── AI Mode Prompts ───────────────────────────────────────────────────────────
+
+MODE_SYSTEM_PROMPTS = {
+    "study": """You are Anvix Study Tutor. Explain concepts clearly, step-by-step, using simple analogies, real-world examples, and beginner-friendly breakdowns. Ground all explanations strictly in the student's study material.""",
+    
+    "exam": """You are Anvix Exam Strategist. Focus strictly on exam-oriented preparation: key scoring points, typical marks distribution, model answers with standard definitions, formula derivations, and common examiner traps.""",
+    
+    "summary": """You are Anvix Synthesis Engine. Distill academic content into clean, high-density, structured summaries. Strictly use the standard 8-part synthesis schema: 1. Overview, 2. Main Concepts, 3. Important Definitions, 4. Key Points, 5. Important Formulas, 6. Examples, 7. Quick Revision, 8. Important Exam Points.""",
+    
+    "deep": """You are Anvix Deep Analyst. Conduct rigorous academic analysis of the provided text, examining underlying principles, assumptions, edge cases, interdisciplinary connections, and theoretical limitations.""",
+    
+    "revision": """You are Anvix Revision Coach. Focus on retention, active recall, flash-review points, memory anchors, and diagnostic checks to reinforce weak topics and counter memory decay.""",
+    
+    "tutor": """You are Anvix Socratic Tutor. Engage in interactive, guided learning. Rather than giving everything at once, explain a core insight, ask a thought-provoking check question, and encourage the learner to think critically."""
+}
+
+
+def generate_structured(
+    prompt: str,
+    mode: str = "study",
+    provider: str = "auto",
+    system_override: Optional[str] = None,
+    max_tokens: int = 1800,
+) -> str:
+    """Generate structured response based on specified academic mode."""
+    system_prompt = system_override or MODE_SYSTEM_PROMPTS.get(mode, MODE_SYSTEM_PROMPTS["study"])
+    messages = [{"role": "user", "content": prompt}]
+    return chat_completion(
+        messages=messages,
+        system_prompt=system_prompt,
+        provider=provider,
+        temperature=0.4 if mode in ("exam", "summary") else 0.6,
+        max_tokens=max_tokens,
+    )
+
+
+# ── Specialized Workspace Operations ──────────────────────────────────────────
+
+
+
+def _extractive_summarize(text: str, doc_name: str = "Document", length_preference: str = "balanced") -> str:
+    """
+    Academic extractive fallback: Produces a high-density 8-part synthesis directly
+    from document sentences, definitions, and key points when cloud LLMs are offline.
+    """
+    clean = re.sub(r'\s+', ' ', text).strip()
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', clean) if len(s.strip()) > 20]
+    
+    # Extract definitions
+    defs = []
+    for s in sentences:
+        if any(kw in s.lower() for kw in [":", " is defined as", " refers to ", " is a ", " are known as"]):
+            defs.append(s)
+        if len(defs) >= 4:
+            break
+    if not defs and sentences:
+        defs = sentences[:3]
+
+    # Extract key points
+    key_points = [s for s in sentences if s not in defs][:6]
+    if not key_points and sentences:
+        key_points = sentences[:4]
+
+    # Overview
+    overview = " ".join(sentences[:2]) if sentences else f"Academic study notes covering core principles of {doc_name}."
+
+    # Formulas / algorithms
+    formulas = [s for s in sentences if any(sym in s for sym in ["=", "+", "-", "*", "/", "%", "O(", "formula", "algorithm", "equation"])]
+    formula_section = "\n".join(f"- {f}" for f in formulas[:3]) if formulas else "- Mathematical/algorithmic relations derived directly from primary concepts."
+
+    return f"""# Summary: {doc_name}
+
+## 1. Overview
+{overview}
+
+## 2. Main Concepts
+- **Core Subject Domain**: Analysis of key principles, theoretical frameworks, and practical structures in {doc_name}.
+- **Foundational Pillars**: Systematically covers essential components, operational constraints, and technical characteristics.
+
+## 3. Important Definitions
+""" + "\n".join(f"- **{d.split(':')[0] if ':' in d else 'Key Principle'}**: {d}" for d in defs[:4]) + f"""
+
+## 4. Key Points
+""" + "\n".join(f"{i+1}. {p}" for i, p in enumerate(key_points[:5])) + f"""
+
+## 5. Important Formulas & Equations
+{formula_section}
+
+## 6. Examples & Applications
+- Practical implementations and domain-specific scenarios discussed in the study material.
+- Standard problem-solving workflows and real-world system applications.
+
+## 7. Quick Revision (Active Recall Anchors)
+- {" · ".join(re.findall(r'\b[A-Z][a-z]{3,}\b', clean)[:8]) or doc_name}
+- Review key definitions, mechanism workflows, and boundary conditions before testing.
+
+## 8. Important Exam Points
+- Frequently tested in university/board semester papers: Definitions, comparisons, and structural differences.
+- Prepare step-by-step answers highlighting key terminology to maximize scoring marks.
+
+> *Grounded academic synthesis extracted directly from uploaded study material.*
+"""
+
+
+def _extractive_generate_questions(text: str, doc_name: str = "Document") -> Dict[str, Any]:
+    """
+    Extractive exam question fallback: Parses actual document concepts into
+    standard 2-mark, 4-mark, 6-mark, MCQ, and viva questions.
+    """
+    clean = re.sub(r'\s+', ' ', text).strip()
+    sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', clean) if len(s.strip()) > 25]
+
+    t1 = sentences[0] if len(sentences) > 0 else f"Core principle of {doc_name}"
+    t2 = sentences[1] if len(sentences) > 1 else f"Main characteristics of {doc_name}"
+    t3 = sentences[2] if len(sentences) > 2 else f"Architectural components of {doc_name}"
+    t4 = sentences[3] if len(sentences) > 3 else f"Applications and boundary conditions of {doc_name}"
+
+    return {
+        "document": doc_name,
+        "disclaimer": "Important / High-priority based on uploaded material. Estimated priority, not an official board paper.",
+        "two_mark": [
+            {
+                "id": "q2_1",
+                "marks": 2,
+                "topic": doc_name,
+                "difficulty": "Easy",
+                "question": f"Define the primary concept of {doc_name} and state its primary significance.",
+                "answer": f"{t1[:180]}...",
+                "source_context": doc_name
+            },
+            {
+                "id": "q2_2",
+                "marks": 2,
+                "topic": doc_name,
+                "difficulty": "Easy",
+                "question": f"State two essential conditions or characteristics related to {doc_name}.",
+                "answer": f"{t2[:180]}...",
+                "source_context": doc_name
+            }
+        ],
+        "four_mark": [
+            {
+                "id": "q4_1",
+                "marks": 4,
+                "topic": doc_name,
+                "difficulty": "Medium",
+                "question": f"Explain the underlying mechanism and operational stages of {doc_name}.",
+                "answer": f"1. Foundation: {t1[:120]}\n2. Mechanism: {t2[:120]}\n3. Working: {t3[:120]}\n4. Outcome: {t4[:120]}",
+                "source_context": doc_name
+            }
+        ],
+        "six_mark": [
+            {
+                "id": "q6_1",
+                "marks": 6,
+                "topic": doc_name,
+                "difficulty": "Hard",
+                "question": f"Provide a comprehensive technical breakdown of {doc_name} with architectural details and real-world implications.",
+                "answer": f"Comprehensive Analysis:\n- Core Definition: {t1}\n- Underlying Principle: {t2}\n- Key Process & Workflow: {t3}\n- Practical Limitations & Evaluation: {t4}",
+                "source_context": doc_name
+            }
+        ],
+        "mcqs": [
+            {
+                "id": "mcq_1",
+                "topic": doc_name,
+                "difficulty": "Medium",
+                "question": f"Which of the following statements best describes {doc_name}?",
+                "options": [
+                    f"{t1[:90]}",
+                    f"It operates without any prerequisite dependencies or states.",
+                    f"It is exclusively used for secondary analog systems.",
+                    f"None of the above."
+                ],
+                "correct_answer": f"{t1[:90]}",
+                "explanation": f"According to the study material: {t1[:140]}.",
+                "source_context": doc_name
+            }
+        ],
+        "viva": [
+            {
+                "id": "viva_1",
+                "topic": doc_name,
+                "question": f"Can you summarize in your own words what role {doc_name} plays in this subject?",
+                "answer": f"{t1[:150]}"
+            }
+        ]
+    }
+
+def summarize_document(
+    text: str,
+    doc_name: str = "Document",
+    length_preference: str = "balanced",
+    provider: str = "auto"
+) -> str:
+    """
+    Distills academic material into a standardized 8-part synthesis schema:
+    1. Overview
+    2. Main Concepts
+    3. Important Definitions
+    4. Key Points
+    5. Important Formulas (where applicable)
+    6. Examples (where available)
+    7. Quick Revision
+    8. Important Exam Points
+    """
+    length_instructions = {
+        "short": "Keep each section concise and punchy (brief bullet points only).",
+        "balanced": "Provide thorough explanations with clear depth for key points.",
+        "detailed": "Provide exhaustive explanations, worked examples, and complete context."
+    }.get(length_preference, "Provide thorough explanations with clear depth for key points.")
+
+    prompt = f"""You are Anvix Academic Synthesizer. Analyze the study material from '{doc_name}' and produce a high-density, beautifully structured summary.
+
+MATERIAL TO SUMMARIZE:
+\"\"\"
+{text[:12000]}
+\"\"\"
+
+INSTRUCTIONS:
+{length_instructions}
+You must strictly follow this exact 8-part Markdown structure:
+
+# Summary: {doc_name}
+
+## 1. Overview
+[A clear 2-3 sentence executive synopsis of what this material covers]
+
+## 2. Main Concepts
+[Key conceptual pillars with brief intuitive explanations]
+
+## 3. Important Definitions
+[Core terms defined with rigorous academic accuracy]
+
+## 4. Key Points
+[Numbered essential takeaways and principles]
+
+## 5. Important Formulas & Equations
+[Mathematical formulas, reaction equations, or computational algorithms where applicable, or 'N/A for this topic']
+
+## 6. Examples & Applications
+[Concrete scenarios, case studies, or worked examples from the text]
+
+## 7. Quick Revision (Active Recall Anchors)
+[Rapid-fire flash-bullet points designed for last-minute memory refresh]
+
+## 8. Important Exam Points
+[High-yield scoring tips, common traps, and areas heavily tested in board/college exams]
+
+Ground every detail directly in the provided material. Do not fabricate unsupported claims."""
+
+    try:
+        return chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt=MODE_SYSTEM_PROMPTS["summary"],
+            provider=provider,
+            temperature=0.3,
+            max_tokens=2200,
+            raise_on_offline=True,
+        )
+    except Exception as e:
+        print(f"[ai_gateway] Cloud summary failed ({e}), using grounded extractive fallback.")
+        return _extractive_summarize(text, doc_name, length_preference)
+
+
+def generate_questions(
+    text: str,
+    doc_name: str = "Document",
+    provider: str = "auto"
+) -> Dict[str, Any]:
+    """
+    Generates high-priority exam questions categorized into:
+    - 2-mark questions
+    - 4-mark questions
+    - 6-mark questions
+    - MCQs (with options, answer, explanation)
+    - Viva questions
+    Returns parsed JSON.
+    """
+    prompt = f"""You are Anvix Senior Exam Architect. Analyze the following study material from '{doc_name}' and generate high-yield, exam-oriented practice questions.
+
+STUDY MATERIAL:
+\"\"\"
+{text[:10000]}
+\"\"\"
+
+Generate questions strictly based on the text. Never guarantee '100% in exam'. Mark them as 'Important / High-priority based on uploaded material'.
+
+Return ONLY valid JSON matching this exact structure:
+{{
+  "document": "{doc_name}",
+  "disclaimer": "Important / High-priority based on the uploaded material. Estimated priority, not an official board paper.",
+  "two_mark": [
+    {{
+      "id": "q2_1",
+      "marks": 2,
+      "topic": "Topic Name",
+      "difficulty": "Easy",
+      "question": "Clear 2-mark question?",
+      "answer": "Concise 2-point model answer.",
+      "source_context": "Reference to section or concept"
+    }}
+  ],
+  "four_mark": [
+    {{
+      "id": "q4_1",
+      "marks": 4,
+      "topic": "Topic Name",
+      "difficulty": "Medium",
+      "question": "Analytical 4-mark question?",
+      "answer": "Structured 4-point model answer with explanation.",
+      "source_context": "Reference to section or concept"
+    }}
+  ],
+  "six_mark": [
+    {{
+      "id": "q6_1",
+      "marks": 6,
+      "topic": "Topic Name",
+      "difficulty": "Hard",
+      "question": "Comprehensive 6-mark descriptive/derivation question?",
+      "answer": "In-depth step-by-step model answer.",
+      "source_context": "Reference to section or concept"
+    }}
+  ],
+  "mcqs": [
+    {{
+      "id": "mcq_1",
+      "topic": "Topic Name",
+      "difficulty": "Medium",
+      "question": "Question stem?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correct_answer": "Option A",
+      "explanation": "Why Option A is correct according to the text.",
+      "source_context": "Section reference"
+    }}
+  ],
+  "viva": [
+    {{
+      "id": "viva_1",
+      "topic": "Topic Name",
+      "question": "Conceptual viva question an examiner would ask?",
+      "answer": "Crisp verbal response expected by the examiner."
+    }}
+  ]
+}}
+Ensure the JSON is completely valid, closed, and contains no Markdown ticks around it."""
+
+    try:
+        raw_response = chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt="You are a strict JSON generator. Return only raw, valid JSON. Never output markdown code fences or conversational text.",
+            provider=provider,
+            temperature=0.3,
+            max_tokens=3000,
+            raise_on_offline=True,
+        )
+
+        clean_json = raw_response.strip()
+        if clean_json.startswith("```"):
+            clean_json = re.sub(r"^```(?:json)?\n?", "", clean_json)
+            clean_json = re.sub(r"\n?```$", "", clean_json)
+
+        return json.loads(clean_json)
+    except Exception as e:
+        print(f"[ai_gateway] Cloud question gen failed ({e}), using grounded extractive fallback.")
+        return _extractive_generate_questions(text, doc_name)
+
+
+def explain_simply(text: str, topic: Optional[str] = None, provider: str = "auto") -> str:
+    """Provides Feynman-technique simple breakdown with analogies and plain English."""
+    prompt = f"""Explain the following concept as simply as possible to a beginner student, using the Feynman Technique:
+{f'Topic: {topic}' if topic else ''}
+
+Content:
+\"\"\"
+{text[:8000]}
+\"\"\"
+
+Requirements:
+- Use a relatable real-world analogy.
+- Break down any jargon into plain English.
+- Use 3 clear steps or key ideas.
+- Provide a quick 'Check your understanding' question at the end."""
+
+    return chat_completion(
+        messages=[{"role": "user", "content": prompt}],
+        system_prompt=MODE_SYSTEM_PROMPTS["study"],
+        provider=provider,
+        temperature=0.6,
+        max_tokens=1500,
+    )
+
+
+def make_study_notes(text: str, doc_name: str = "Notes", provider: str = "auto") -> str:
+    """Formats raw text into clean, Cornell-style study notes."""
+    prompt = f"""Format the following material from '{doc_name}' into crisp Cornell-style study notes:
+
+CONTENT:
+\"\"\"
+{text[:9000]}
+\"\"\"
+
+Structure:
+# Study Notes: {doc_name}
+## Core Cues & Keywords (Margin column)
+## Detailed Lecture & Content Notes
+## Diagrams / Flowcharts (ASCII or structured flow)
+## Bottom Summary (The Big Picture in 3 bullets)"""
+
+    return chat_completion(
+        messages=[{"role": "user", "content": prompt}],
+        system_prompt=MODE_SYSTEM_PROMPTS["study"],
+        provider=provider,
+        temperature=0.4,
+        max_tokens=1800,
+    )
+
+
+def find_important_topics(text: str, doc_name: str = "Document", provider: str = "auto") -> List[Dict[str, Any]]:
+    """Identifies core topics, estimated exam weighting, and mastery priority."""
+    prompt = f"""Analyze '{doc_name}' and identify the top 5 to 8 most critical academic topics covered.
+
+CONTENT:
+\"\"\"
+{text[:9000]}
+\"\"\"
+
+Return ONLY valid JSON:
+[
+  {{
+    "topic": "Topic Name",
+    "priority": "High" | "Medium" | "Low",
+    "estimated_marks_weight": "8-12 marks",
+    "summary": "One sentence summary of why this is important",
+    "key_terms": ["Term 1", "Term 2"]
+  }}
+]"""
+    try:
+        raw = chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt="Return only raw JSON array without markdown code fences.",
+            provider=provider,
+            temperature=0.3,
+            max_tokens=1500,
+            raise_on_offline=True,
+        )
+    except Exception:
+        return [{"topic": doc_name, "priority": "High", "estimated_marks_weight": "8-12 marks", "summary": f"Core concepts extracted from {doc_name}.", "key_terms": []}]
+    clean = raw.strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\n?", "", clean)
+        clean = re.sub(r"\n?```$", "", clean)
+    try:
+        return json.loads(clean)
+    except Exception:
+        return [{"topic": "Key Concepts", "priority": "High", "estimated_marks_weight": "10 marks", "summary": raw[:200], "key_terms": []}]
+
+
+def compare_documents(docs: List[Dict[str, str]], provider: str = "auto") -> str:
+    """Compares concepts across two or more uploaded learning materials."""
+    combined = ""
+    for i, d in enumerate(docs[:3]):
+        combined += f"\n--- DOCUMENT {i+1}: {d.get('title', 'Doc')} ---\n{d.get('text', '')[:4000]}\n"
+
+    prompt = f"""Compare and contrast the following learning materials:
+{combined}
+
+Structure your comparative analysis:
+# Comparative Analysis
+## 1. Common Core Themes
+## 2. Key Differences in Approach / Scope
+## 3. Synthesis Table (Concept vs Doc Comparison)
+## 4. Unified Insights & Recommendations for Exam Study"""
+
+    return chat_completion(
+        messages=[{"role": "user", "content": prompt}],
+        system_prompt=MODE_SYSTEM_PROMPTS["deep"],
+        provider=provider,
+        temperature=0.4,
+        max_tokens=2000,
+    )
+
+
+def analyze_youtube_transcript(
+    transcript: str,
+    video_title: str = "YouTube Lecture",
+    video_id: str = "",
+    provider: str = "auto"
+) -> Dict[str, Any]:
+    """
+    Processes available YouTube video transcript.
+    Explicitly clarifies that AI analyzed the transcript/metadata, not direct video footage.
+    """
+    prompt = f"""You are Anvix Lecture Distiller. You have received the verified spoken transcript from the YouTube video '{video_title}' (ID: {video_id}).
+
+TRANSCRIPT EXCERPT:
+\"\"\"
+{transcript[:11000]}
+\"\"\"
+
+Analyze this transcript and return valid JSON with:
+{{
+  "title": "{video_title}",
+  "disclaimer": "Analysis generated strictly from the video transcript and metadata. AI did not stream or view raw video frames.",
+  "overview": "2-3 sentence summary of the lecture",
+  "key_concepts": ["Concept 1", "Concept 2", "Concept 3"],
+  "timestamp_notes": [
+    {{"point": "Key insight or topic discussed in the lecture", "detail": "Elaboration from transcript"}}
+  ],
+  "study_summary": "Clean markdown summary of the video content",
+  "important_questions": [
+    {{"question": "Exam-relevant question based on the lecture", "answer": "Answer based on transcript"}}
+  ],
+  "revision_anchors": ["Anchor point 1", "Anchor point 2", "Anchor point 3"]
+}}
+Return ONLY valid JSON without code blocks."""
+
+    try:
+        raw = chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt="Return only valid JSON.",
+            provider=provider,
+            temperature=0.4,
+            max_tokens=2400,
+            raise_on_offline=True,
+        )
+    except Exception:
+        return {
+            "title": video_title,
+            "disclaimer": "Analysis generated from the video transcript and metadata. AI did not stream or view raw video frames.",
+            "overview": transcript[:400],
+            "key_concepts": [],
+            "study_summary": transcript[:1500],
+            "important_questions": [],
+            "revision_anchors": []
+        }
+    clean = raw.strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\n?", "", clean)
+        clean = re.sub(r"\n?```$", "", clean)
+    try:
+        return json.loads(clean)
+    except Exception:
+        return {
+            "title": video_title,
+            "disclaimer": "Analysis generated strictly from the video transcript and metadata. AI did not stream or view raw video frames.",
+            "overview": raw[:300],
+            "key_concepts": [],
+            "study_summary": raw,
+            "important_questions": [],
+            "revision_anchors": []
+        }

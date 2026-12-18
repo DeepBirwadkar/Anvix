@@ -1,0 +1,402 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ==========================================================
+   ANVIX Design System
+   Warm cream / paper / midnight ink with neo-brutalist accents
+   ========================================================== */
+
+:root {
+  /* ---- ANVIX Landing Page Design System ---- */
+  --cream:                 #fff7e8;   /* Warm soft cream paper canvas */
+  --paper:                 #fffdf7;   /* Clean crisp warm card paper */
+  --dew:                   #fff1c2;   /* Soft butter accent well */
+  --ink:                   #1d1b2e;   /* Deep midnight ink */
+  --ink-2:                 #3c3852;   /* Secondary readable ink */
+  --ink-soft:              #5b5670;   /* Muted caption ink */
+  --accent:                #ffc53d;   /* Golden yellow warm accent */
+  --accent-ink:            #1d1b2e;   /* Text on accent */
+  --green:                 #2fb27a;   /* Fresh mint status green */
+  --line:                  #1d1b2e;   /* Chunky ink border */
+  --shadow:                0 6px 0 var(--ink);
+
+  --cocoa:                 #1d1b2e;
+  --orange:                #ffc53d;
+  --sienna:                #3c3852;
+  --mute:                  #5b5670;
+  --rule:                  #1d1b2e;
+  --white:                 #fffdf7;
+
+  /* Structural aliases */
+  --board:                 #fff7e8;
+  --board-deep:            #fff4dc;
+  --board-surface:         #fffdf7;
+  --board-elevated:        #fffdf7;
+  --board-recessed:        #fff1c2;
+
+  --blue:                  #3b82f6;
+  --yellow:                #ffc53d;
+  --pink:                  #ff8fab;
+  --mint:                  #2fb27a;
+  --soft:                  #fff0d0;
+  --chalk:                 #1d1b2e;
+  --chalk-soft:            #5b5670;
+
+  /* Legacy mappings */
+  --ink2:                  #fffdf7;
+  --ink3:                  #fff1c2;
+  --mut:                   #5b5670;
+  --hl:                    #ffc53d;
+  --pen:                   #1d1b2e;
+  --paperink:              #1d1b2e;
+  --teal:                  #2fb27a;
+
+  --disp: 'Fredoka', 'Nunito', system-ui, sans-serif;
+  --body: 'Nunito', system-ui, -apple-system, sans-serif;
+  --hand: 'Caveat', cursive;
+
+  /* ---- Core Palette Tokens ---- */
+  --color-void:            #fff7e8;
+  --color-void-deep:       #fff4dc;
+  --color-void-surface:    #fffdf7;
+  --color-void-elevated:   #fffdf7;
+  --color-void-recessed:   #fff1c2;
+
+  --color-hairline:        #1d1b2e;
+  --color-divider:         #1d1b2e;
+
+  /* ---- Accent System ---- */
+  --color-iris:            #ffc53d;
+  --color-iris-bright:     #ffd269;
+  --color-iris-dim:        rgba(255, 197, 61, 0.2);
+  --color-iris-border:     #1d1b2e;
+  --color-iris-glow:       rgba(255, 197, 61, 0.35);
+
+  --color-coral:           #ffc53d;
+  --color-coral-hover:     #ffd269;
+  --color-coral-dim:       rgba(255, 197, 61, 0.2);
+  --color-coral-border:    #1d1b2e;
+
+  --color-saffron:         #ffc53d;
+  --color-saffron-dim:     rgba(255, 197, 61, 0.2);
+
+  --color-verdant:         #2fb27a;
+  --color-verdant-dim:     rgba(47, 178, 122, 0.18);
+
+  --color-teal:            #2fb27a;
+  --color-teal-dim:        rgba(47, 178, 122, 0.18);
+
+  /* ---- Typography Scale ---- */
+  --color-bone:            #1d1b2e;
+  --color-ash:             #3c3852;
+  --color-smoke:           #5b5670;
+  --color-iron:            #716b8a;
+
+  /* ---- Spacing ---- */
+  --sp-4:   4px;
+  --sp-8:   8px;
+  --sp-12:  12px;
+  --sp-16:  16px;
+  --sp-24:  24px;
+  --sp-32:  32px;
+  --sp-40:  40px;
+  --sp-48:  48px;
+  --sp-64:  64px;
+  --sp-96:  96px;
+
+  /* ---- Radii ---- */
+  --radius-xs:     4px;
+  --radius-sm:     6px;
+  --radius-md:     10px;
+  --radius-lg:     14px;
+  --radius-xl:     18px;
+  --radius-2xl:    24px;
+  --radius-pill:   9999px;
+  --radius-pill:   9999px;
+}
+
+/* ==========================================================
+   BASE LAYER
+   ========================================================== */
+@layer base {
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+    background-color: #fff7e8;
+    color: #1d1b2e;
+  }
+
+  body {
+    margin: 0;
+    background-color: #fff7e8;
+    color: #1d1b2e;
+    font-family: var(--body);
+    font-size: 16px;
+    font-weight: 500;
+    line-height: 1.6;
+    letter-spacing: 0.01em;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--disp);
+    color: #1d1b2e;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    margin: 0;
+  }
+
+  p, li, blockquote {
+    color: #3c3852;
+    line-height: 1.6;
+  }
+
+  a { color: inherit; text-decoration: none; }
+
+  img { max-width: 100%; display: block; }
+
+  ::selection {
+    background-color: #ffc53d;
+    color: #1d1b2e;
+  }
+
+  /* Scrollbars */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: #1d1b2e;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: #3c3852; }
+}
+
+/* ==========================================================
+   COMPONENT LAYER
+   ========================================================== */
+@layer components {
+  /* Crisp Subtle Dot Grid Background */
+  .blueprint-bg, .chalkboard-bg {
+    background-color: #fff7e8;
+    background-image:
+      radial-gradient(rgba(29, 27, 46, 0.12) 1.5px, transparent 1.5px);
+    background-size: 24px 24px;
+  }
+
+  /* Surfaces */
+  .surface-void        { background-color: #fff7e8; }
+  .surface-deep        { background-color: #fff4dc; }
+  .surface-panel       { background-color: #fffdf7; border: 2.5px solid #1d1b2e; border-radius: 20px; box-shadow: 0 5px 0 #1d1b2e; }
+  .surface-elevated    { background-color: #fffdf7; border: 2.5px solid #1d1b2e; border-radius: 20px; box-shadow: 0 7px 0 #1d1b2e; }
+  .surface-recessed    { background-color: #fff1c2; border: 2px solid #1d1b2e; border-radius: 14px; }
+  .surface-sidebar     { background-color: #fffdf7; border-right: 2.5px solid #1d1b2e; }
+
+  /* Stark landing page style card */
+  .dala-card {
+    background: #fffdf7;
+    border: 2.5px solid #1d1b2e;
+    border-radius: 20px;
+    box-shadow: 0 5px 0 #1d1b2e;
+  }
+
+  /* Anvix tactile golden accent button */
+  .btn-iris, .btn-coral, .dk-btn-yellow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 22px;
+    border-radius: 16px;
+    background: #ffc53d;
+    color: #1d1b2e !important;
+    font-family: var(--disp);
+    font-weight: 700;
+    font-size: 15px;
+    border: 2.5px solid #1d1b2e;
+    box-shadow: 0 4px 0 #1d1b2e;
+    cursor: pointer;
+    transition: transform 0.08s ease, box-shadow 0.08s ease, background 0.1s ease;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .btn-iris:hover, .btn-coral:hover, .dk-btn-yellow:hover {
+    background: #ffd269;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 0 #1d1b2e;
+  }
+  .btn-iris:active, .btn-coral:active, .dk-btn-yellow:active {
+    transform: translateY(3px);
+    box-shadow: 0 1px 0 #1d1b2e;
+  }
+
+  /* Ink tactile button */
+  .dk-btn-ink {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 22px;
+    border-radius: 16px;
+    background: #1d1b2e;
+    color: #fffdf7 !important;
+    font-family: var(--disp);
+    font-weight: 700;
+    font-size: 15px;
+    border: 2.5px solid #1d1b2e;
+    box-shadow: 0 4px 0 #1d1b2e;
+    cursor: pointer;
+    transition: transform 0.08s ease, box-shadow 0.08s ease;
+  }
+  .dk-btn-ink:hover {
+    background: #3c3852;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 0 #1d1b2e;
+  }
+  .dk-btn-ink:active {
+    transform: translateY(3px);
+    box-shadow: 0 1px 0 #1d1b2e;
+  }
+
+  /* Paper tactile line button */
+  .dk-btn-line {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 22px;
+    border-radius: 16px;
+    background: #fffdf7;
+    color: #1d1b2e !important;
+    font-family: var(--disp);
+    font-weight: 700;
+    font-size: 15px;
+    border: 2.5px solid #1d1b2e;
+    box-shadow: 0 4px 0 #1d1b2e;
+    cursor: pointer;
+    transition: transform 0.08s ease, box-shadow 0.08s ease, background 0.1s ease;
+  }
+  .dk-btn-line:hover {
+    background: #fff7e8;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 0 #1d1b2e;
+  }
+  .dk-btn-line:active {
+    transform: translateY(3px);
+    box-shadow: 0 1px 0 #1d1b2e;
+  }
+
+  /* Sticky Note component */
+  .sticky-note {
+    position: relative;
+    padding: 18px 20px;
+    color: #171717;
+    font-family: var(--disp);
+    font-weight: 600;
+    border-radius: 2px;
+    box-shadow: 0 12px 24px -10px rgba(0, 0, 0, 0.2);
+  }
+  .sticky-note::before {
+    content: "";
+    position: absolute;
+    top: -10px;
+    left: 50%;
+    width: 60px;
+    height: 20px;
+    transform: translateX(-50%) rotate(-2deg);
+    background: rgba(255, 255, 255, 0.65);
+    border-radius: 2px;
+  }
+  .sticky-note-yellow { background: #ffedd5; color: #7c2d12; border: 1.5px solid #ea580c; }
+  .sticky-note-pink   { background: #fdf2f8; color: #9d174d; border: 1.5px solid #f472b6; }
+  .sticky-note-mint   { background: #f0fdf4; color: #166534; border: 1.5px solid #86efac; }
+
+  /* Ghost link */
+  .btn-ghost-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--body);
+    font-size: 14px;
+    font-weight: 600;
+    color: #4f3f31;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 0;
+    transition: color 0.15s;
+    text-decoration: none;
+  }
+  .btn-ghost-link:hover { color: #000000; text-decoration: underline; }
+
+  /* Highlight glow */
+  .iris-glow { box-shadow: 0 0 24px -4px rgba(0, 0, 0, 0.25); }
+
+  /* Hairline rule */
+  .hairline { border-color: #000000; }
+
+  /* Typography utilities */
+  .text-display  { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 72px;  font-weight: 800; letter-spacing: -0.04em; line-height: 1.0; }
+  .text-hero     { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 56px;  font-weight: 800; letter-spacing: -0.035em; line-height: 1.05; }
+  .text-title    { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 40px;  font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; }
+  .text-section  { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 32px;  font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
+  .text-heading  { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 24px;  font-weight: 700; letter-spacing: -0.02em; line-height: 1.25; }
+  .text-subhead  { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 18px;  font-weight: 600; letter-spacing: -0.01em; line-height: 1.35; }
+  .text-body-lg  { font-family: "Nunito Sans", sans-serif; font-size: 17px;  font-weight: 500; line-height: 1.6; }
+  .text-body     { font-family: "Nunito Sans", sans-serif; font-size: 15px;  font-weight: 500; line-height: 1.55; }
+  .text-ui       { font-family: "Nunito Sans", sans-serif; font-size: 13.5px;font-weight: 600; line-height: 1.4; }
+  .text-label    { font-family: "Rubik", "Nunito Sans", sans-serif; font-size: 11px;  font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  .text-mono     { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+}
+
+/* ==========================================================
+   ANIMATION KEYFRAMES
+   ========================================================== */
+@layer utilities {
+  @keyframes float-gentle {
+    0%, 100% { transform: translateY(0px) rotate(0deg); }
+    33%       { transform: translateY(-6px) rotate(1deg); }
+    66%       { transform: translateY(-3px) rotate(-0.5deg); }
+  }
+
+  @keyframes iris-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(123, 92, 240, 0); }
+    50%       { box-shadow: 0 0 0 8px rgba(123, 92, 240, 0); }
+  }
+
+  @keyframes saffron-blink {
+    0%, 90%, 100% { opacity: 1; }
+    95%           { opacity: 0.3; }
+  }
+
+  @keyframes drift {
+    0%   { transform: translateX(0) translateY(0); }
+    25%  { transform: translateX(4px) translateY(-6px); }
+    50%  { transform: translateX(-3px) translateY(-10px); }
+    75%  { transform: translateX(5px) translateY(-5px); }
+    100% { transform: translateX(0) translateY(0); }
+  }
+
+  @keyframes fade-up {
+    from { opacity: 0; transform: translateY(20px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+
+  @keyframes spin-slow { to { transform: rotate(360deg); } }
+
+  .animate-float    { animation: float-gentle 8s ease-in-out infinite; }
+  .animate-drift    { animation: drift 12s ease-in-out infinite; }
+  .animate-fade-up  { animation: fade-up 0.6s cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .animate-fade-in  { animation: fade-in 0.4s ease both; }
+  .animate-spin-slow { animation: spin-slow 3s linear infinite; }
+  .animate-blink    { animation: saffron-blink 4s ease-in-out infinite; }
+}
