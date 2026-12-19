@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api import chat, ocr, memory, scenario, evaluate, docs, user, billing, whiteboard
@@ -7,14 +8,21 @@ from app.middleware.auth import AuthMiddleware
 
 app = FastAPI(title="Anvix API", version="0.1.0")
 
+_allowed_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://anvix.vercel.app",
+    "https://anvix-twin.vercel.app",
+    "https://anvix-seven.vercel.app",
+]
+for _env_origin in (os.getenv("FRONTEND_URL"), os.getenv("APP_URL")):
+    if _env_origin and _env_origin.strip() not in _allowed_origins:
+        _allowed_origins.append(_env_origin.strip().rstrip("/"))
+
 # CORS - must be first middleware so OPTIONS preflight is handled
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "https://anvix.vercel.app",
-    ],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

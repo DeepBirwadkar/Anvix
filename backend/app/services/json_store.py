@@ -19,9 +19,19 @@ _FILE_LOCKS: Dict[str, threading.RLock] = {}
 
 
 def get_cache_dir() -> str:
-    """Returns active cache directory, allowing ANVIX_CACHE_DIR override for tests."""
+    """Returns active cache directory; uses /tmp on serverless read-only filesystems (e.g. Vercel)."""
     override = os.getenv("ANVIX_CACHE_DIR", "").strip()
-    return override if override else _DEFAULT_CACHE_DIR
+    if override:
+        return override
+    if os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+        return os.path.join(tempfile.gettempdir(), "anvix_cache")
+    parent = os.path.dirname(_DEFAULT_CACHE_DIR)
+    if os.path.exists(_DEFAULT_CACHE_DIR):
+        if not os.access(_DEFAULT_CACHE_DIR, os.W_OK):
+            return os.path.join(tempfile.gettempdir(), "anvix_cache")
+    elif os.path.exists(parent) and not os.access(parent, os.W_OK):
+        return os.path.join(tempfile.gettempdir(), "anvix_cache")
+    return _DEFAULT_CACHE_DIR
 
 
 def get_cache_path(filename: str) -> str:

@@ -1,4 +1,5 @@
 import os
+import tempfile
 import uuid
 import hashlib
 import hmac
@@ -26,7 +27,15 @@ _DEFAULT_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."
 
 
 def _users_file_path() -> str:
-    data_dir = os.getenv("ANVIX_DATA_DIR", "").strip() or _DEFAULT_DATA_DIR
+    override = os.getenv("ANVIX_DATA_DIR", "").strip()
+    if override:
+        data_dir = override
+    elif os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+        data_dir = os.path.join(tempfile.gettempdir(), "anvix_data")
+    elif os.path.exists(_DEFAULT_DATA_DIR) and not os.access(_DEFAULT_DATA_DIR, os.W_OK):
+        data_dir = os.path.join(tempfile.gettempdir(), "anvix_data")
+    else:
+        data_dir = _DEFAULT_DATA_DIR
     return os.path.join(data_dir, "users.json")
 
 

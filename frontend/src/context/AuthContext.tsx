@@ -267,7 +267,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               password,
             });
 
-            if (!error && data?.user) {
+            if (error) {
+              const errMsg = error.message || "";
+              if (/email not confirmed/i.test(errMsg)) {
+                return { success: false, error: "Please confirm your email address before signing in." };
+              }
+            } else if (data?.user) {
               const mapped = mapSupabaseUser(data.user);
               if (data.session) {
                 setSession(data.session);
@@ -330,6 +335,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { success: false, error: "Invalid email or password." };
       } catch (err: unknown) {
         const msg = extractAuthError(err);
+        if (/failed to fetch/i.test(msg)) {
+          return {
+            success: false,
+            error: `Unable to reach the ANVIX API server (${api.BASE}). Check NEXT_PUBLIC_API_BASE_URL or CORS configuration.`,
+          };
+        }
         return { success: false, error: msg };
       }
     },
@@ -370,7 +381,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               },
             });
 
-            if (!sbError && sbData?.user) {
+            if (sbError) {
+              const sbMsg = sbError.message || "Registration failed.";
+              // Surface genuine auth/validation errors directly instead of falling back to unreachable backend
+              if (!/failed to fetch|network|fetch/i.test(sbMsg)) {
+                return { success: false, error: sbMsg };
+              }
+              console.warn("[Auth] Supabase signUp network notice:", sbMsg);
+            } else if (sbData?.user) {
               authUserId = sbData.user.id;
               if (sbData.session) {
                 authToken = sbData.session.access_token;
@@ -382,7 +400,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        // 2. Register / sync with backend API (only send Supabase user id when verified session token exists)
+        // 2. Email confirmation required (Supabase created user without active session yet)
         if (authUserId && !authToken) {
           return {
             success: false,
@@ -390,22 +408,52 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
-        const res = await api.post<AuthResponse>(
-          "/api/user/signup",
-          {
-            ...(authToken && authUserId ? { id: authUserId } : {}),
-            name: cleanName,
-            email: cleanEmail,
-            password,
-            institution,
-          },
-          authToken
-            ? { headers: { Authorization: `Bearer ${authToken}` } }
-            : undefined
-        );
+        // 3. If Supabase already issued a verified session, sync backend profile best-effort
+        if (authUserId && authToken) {
+          let syncedUser: Partial<AnvixUser> = {};
+          try {
+            const syncRes = await api.post<AuthResponse>(
+              "/api/user/signup",
+              {
+                id: authUserId,
+                name: cleanName,
+                email: cleanEmail,
+                password,
+                institution,
+              },
+              { headers: { Authorization: `Bearer ${authToken}` } }
+            );
+            if (syncRes?.user) syncedUser = syncRes.user;
+          } catch {
+            // Backend sync is non-blocking when Supabase Auth session is already active
+          }
 
-        const effectiveId = authUserId || res?.user?.id || "";
-        const effectiveToken = authToken || res?.token || "";
+          const userObj: AnvixUser = {
+            id: authUserId,
+            email: cleanEmail,
+            name: cleanName,
+            role: syncedUser.role || "student",
+            institution: syncedUser.institution || institution,
+          };
+          setUser(userObj);
+          if (typeof window !== "undefined") {
+            localStorage.setItem("anvix_token", authToken);
+            localStorage.setItem("anvix_user", JSON.stringify(userObj));
+            window.dispatchEvent(new Event("anvix:auth_changed"));
+          }
+          return { success: true, user: userObj };
+        }
+
+        // 4. Fallback to backend API signup when Supabase session was not created
+        const res = await api.post<AuthResponse>("/api/user/signup", {
+          name: cleanName,
+          email: cleanEmail,
+          password,
+          institution,
+        });
+
+        const effectiveId = res?.user?.id || "";
+        const effectiveToken = res?.token || "";
         if (!effectiveId || !effectiveToken) {
           return { success: false, error: "Could not complete signup verification. Please try again." };
         }
@@ -427,6 +475,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return { success: true, user: userObj };
       } catch (err: unknown) {
         const msg = extractAuthError(err);
+        if (/failed to fetch/i.test(msg)) {
+          return {
+            success: false,
+            error: `Unable to reach the ANVIX API server (${api.BASE}). Check NEXT_PUBLIC_API_BASE_URL or CORS configuration.`,
+          };
+        }
         return { success: false, error: msg };
       }
     },
