@@ -4,6 +4,7 @@ pydantic==2.*
 pydantic-settings
 passlib
 supabase
+pyjwt[crypto]
 pytesseract==0.3.13
 pypdf
 pillow

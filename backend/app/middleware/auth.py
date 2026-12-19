@@ -4,6 +4,7 @@ Validates Bearer JWT tokens from Authorization headers.
 Extracts user identity and enforces strict JWT authentication on protected endpoints.
 Supports both local HS256 signed tokens and live Supabase Auth tokens.
 """
+import os
 import json
 import base64
 import hmac
@@ -11,8 +12,9 @@ import hashlib
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 import anyio
+import httpx
 from fastapi import Request, HTTPException, Security, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -21,8 +23,43 @@ from app.database import supabase
 
 security = HTTPBearer(auto_error=False)
 
+_DEFAULT_SUPABASE_URL = "https://kaawipmrapywbgcohfdy.supabase.co"
+_ASYMMETRIC_ALGS = ("ES256", "RS256", "EdDSA")
+
 # Short-lived in-memory verification cache for remote Supabase token checks (token_sha256 -> (expires_ts, payload))
 _SUPABASE_TOKEN_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+# Public JWKS cache by base URL (base_url -> (expires_ts, keys))
+_JWKS_CACHE: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
+
+
+def _get_supabase_base_url() -> str:
+    """Returns the configured Supabase project base URL without trailing slash."""
+    for candidate in (
+        getattr(settings, "supabase_url", ""),
+        os.getenv("SUPABASE_URL", ""),
+        os.getenv("NEXT_PUBLIC_SUPABASE_URL", ""),
+    ):
+        cleaned = (candidate or "").strip().rstrip("/")
+        if cleaned and not cleaned.startswith("https://your-project"):
+            return cleaned
+    return _DEFAULT_SUPABASE_URL
+
+
+def _get_supabase_api_key() -> str:
+    """Returns an available Supabase API key from settings or environment variables."""
+    for candidate in (
+        getattr(settings, "supabase_service_role_key", ""),
+        getattr(settings, "supabase_service_key", ""),
+        getattr(settings, "supabase_anon_key", ""),
+        os.getenv("SUPABASE_SERVICE_ROLE_KEY", ""),
+        os.getenv("SUPABASE_SERVICE_KEY", ""),
+        os.getenv("SUPABASE_ANON_KEY", ""),
+        os.getenv("NEXT_PUBLIC_SUPABASE_ANON_KEY", ""),
+    ):
+        cleaned = (candidate or "").strip()
+        if cleaned and not cleaned.startswith("your-"):
+            return cleaned
+    return ""
 
 
 def get_jwt_secret() -> str:
@@ -107,23 +144,108 @@ def _is_expired(payload: Dict[str, Any]) -> bool:
     return True
 
 
-def _verify_via_supabase(token: str) -> Optional[Dict[str, Any]]:
-    """Verifies an external Supabase JWT via supabase.auth.get_user with short-TTL caching."""
-    if not supabase:
+def _fetch_jwks(base_url: str, force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Fetches and caches public JWKS keys from Supabase Auth."""
+    now_mono = time.monotonic()
+    if not force_refresh:
+        cached = _JWKS_CACHE.get(base_url)
+        if cached and cached[0] > now_mono:
+            return cached[1]
+    try:
+        resp = httpx.get(f"{base_url}/auth/v1/.well-known/jwks.json", timeout=5.0)
+        if resp.status_code != 200:
+            return []
+        keys = resp.json().get("keys", [])
+        if isinstance(keys, list) and keys:
+            _JWKS_CACHE[base_url] = (now_mono + 3600.0, keys)
+            return keys
+    except Exception:
+        pass
+    return []
+
+
+def _verify_via_jwks(token: str, header_b64: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Cryptographically verifies ES256/RS256 Supabase JWTs using the project's public JWKS."""
+    try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        alg = header.get("alg")
+        kid = header.get("kid")
+        if alg not in _ASYMMETRIC_ALGS or not kid:
+            return None
+
+        sb_url = _get_supabase_base_url()
+        expected_iss = f"{sb_url}/auth/v1"
+        if (payload.get("iss") or "").rstrip("/") != expected_iss:
+            return None
+
+        import jwt
+        from jwt import PyJWK
+
+        keys = _fetch_jwks(sb_url, force_refresh=False)
+        jwk_dict = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid), None)
+        if not jwk_dict:
+            keys = _fetch_jwks(sb_url, force_refresh=True)
+            jwk_dict = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid), None)
+        if not jwk_dict:
+            return None
+
+        jwk = PyJWK.from_dict(jwk_dict)
+        verified = jwt.decode(
+            token,
+            jwk.key,
+            algorithms=[alg],
+            issuer=expected_iss,
+            options={"verify_aud": False},
+        )
+        return verified if isinstance(verified, dict) and verified.get("sub") else None
+    except Exception:
         return None
+
+
+def _verify_via_supabase(token: str) -> Optional[Dict[str, Any]]:
+    """Verifies an external Supabase JWT via SDK or direct /auth/v1/user lookup with short-TTL caching."""
     cache_key = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now_mono = time.monotonic()
     cached = _SUPABASE_TOKEN_CACHE.get(cache_key)
     if cached and cached[0] > now_mono:
         return cached[1]
+
+    if supabase:
+        try:
+            res = supabase.auth.get_user(token)
+            if res and res.user:
+                payload = {
+                    "sub": res.user.id,
+                    "email": res.user.email or "",
+                    "user_metadata": getattr(res.user, "user_metadata", {}) or {},
+                }
+                _SUPABASE_TOKEN_CACHE[cache_key] = (now_mono + 60.0, payload)
+                return payload
+        except Exception:
+            pass
+
+    sb_url = _get_supabase_base_url()
+    sb_key = _get_supabase_api_key()
+    if not sb_url or not sb_key:
+        return None
+
     try:
-        res = supabase.auth.get_user(token)
-        if not (res and res.user):
+        resp = httpx.get(
+            f"{sb_url}/auth/v1/user",
+            headers={"Authorization": f"Bearer {token}", "apikey": sb_key},
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return None
+        user_data = resp.json()
+        if not isinstance(user_data, dict) or not user_data.get("id"):
             return None
         payload = {
-            "sub": res.user.id,
-            "email": res.user.email or "",
-            "user_metadata": getattr(res.user, "user_metadata", {}) or {},
+            "sub": user_data["id"],
+            "email": user_data.get("email") or "",
+            "user_metadata": user_data.get("user_metadata") or {},
         }
         _SUPABASE_TOKEN_CACHE[cache_key] = (now_mono + 60.0, payload)
         return payload
@@ -136,7 +258,8 @@ def decode_token(token: str) -> Optional[Dict[str, Any]]:
     if not token or not isinstance(token, str):
         return None
     try:
-        parts = token.strip().split(".")
+        cleaned_token = token.strip()
+        parts = cleaned_token.split(".")
         if len(parts) != 3:
             return None
         header_b64, payload_b64, sig_b64 = parts
@@ -151,8 +274,13 @@ def decode_token(token: str) -> Optional[Dict[str, Any]]:
         if _verify_jwt_signature(header_b64, payload_b64, sig_b64):
             return payload
 
-        # Fallback: remote Supabase verification for RS256/ES256 or Supabase-signed tokens
-        sb_payload = _verify_via_supabase(token.strip())
+        # Asymmetric Supabase JWTs (ES256/RS256) verified cryptographically via public JWKS
+        jwks_payload = _verify_via_jwks(cleaned_token, header_b64, payload)
+        if jwks_payload:
+            return {**payload, **jwks_payload}
+
+        # Fallback: remote Supabase verification for tokens signed without local JWKS match
+        sb_payload = _verify_via_supabase(cleaned_token)
         if sb_payload:
             return {**payload, **sb_payload}
         return None

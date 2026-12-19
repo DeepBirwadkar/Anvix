@@ -305,3 +305,84 @@ def test_user_byok_api_keys_isolation():
     assert del_a.status_code == 200
     assert del_a.json()["config"]["using_custom_keys"] is False
 
+
+def test_supabase_es256_jwks_and_http_user_verification(monkeypatch):
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import ec
+    import app.middleware.auth as mw_auth
+
+    priv_key = ec.generate_private_key(ec.SECP256R1())
+    pub_jwk = json.loads(pyjwt.algorithms.ECAlgorithm.to_jwk(priv_key.public_key()))
+    pub_jwk["kid"] = "test-es256-kid"
+    pub_jwk["alg"] = "ES256"
+    pub_jwk["use"] = "sig"
+
+    expected_iss = f"{mw_auth._get_supabase_base_url()}/auth/v1"
+    valid_es256 = pyjwt.encode(
+        {
+            "sub": "11111111-1111-4111-8111-111111111111",
+            "email": "oauth@anvix.ai",
+            "iss": expected_iss,
+            "aud": "authenticated",
+            "exp": 9999999999,
+        },
+        priv_key,
+        algorithm="ES256",
+        headers={"kid": "test-es256-kid"},
+    )
+
+    other_key = ec.generate_private_key(ec.SECP256R1())
+    forged_es256 = pyjwt.encode(
+        {
+            "sub": "11111111-1111-4111-8111-111111111111",
+            "email": "oauth@anvix.ai",
+            "iss": expected_iss,
+            "exp": 9999999999,
+        },
+        other_key,
+        algorithm="ES256",
+        headers={"kid": "test-es256-kid"},
+    )
+
+    monkeypatch.setattr(mw_auth, "_fetch_jwks", lambda base_url, force_refresh=False: [pub_jwk])
+    monkeypatch.setattr(mw_auth, "_verify_via_supabase", lambda token: None)
+
+    decoded = mw_auth.decode_token(valid_es256)
+    assert decoded is not None
+    assert decoded["sub"] == "11111111-1111-4111-8111-111111111111"
+    assert decoded["email"] == "oauth@anvix.ai"
+    assert mw_auth.decode_token(forged_es256) is None
+
+    # Protected endpoint accepts the verified ES256 Supabase token even with supabase SDK = None
+    me_res = client.get("/api/user/me", headers={"Authorization": f"Bearer {valid_es256}"})
+    assert me_res.status_code == 200
+    assert me_res.json()["email"] == "oauth@anvix.ai"
+
+    # Also verify HTTP /auth/v1/user fallback when supabase SDK client is None
+    monkeypatch.undo()
+    mw_auth._SUPABASE_TOKEN_CACHE.clear()
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    monkeypatch.setattr(mw_auth, "supabase", None)
+    monkeypatch.setattr(mw_auth, "_get_supabase_api_key", lambda: "anon-key-test")
+    monkeypatch.setattr(
+        mw_auth.httpx,
+        "get",
+        lambda url, headers=None, timeout=5.0: _FakeResp(
+            200,
+            {"id": "22222222-2222-4222-8222-222222222222", "email": "http@anvix.ai", "user_metadata": {"name": "HttpUser"}},
+        ),
+    )
+    sb_user = mw_auth._verify_via_supabase("sb-opaque-hs256-token")
+    assert sb_user is not None
+    assert sb_user["sub"] == "22222222-2222-4222-8222-222222222222"
+    assert sb_user["email"] == "http@anvix.ai"
+
+

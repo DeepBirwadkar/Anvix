@@ -3,6 +3,7 @@
  * Uses NEXT_PUBLIC_API_BASE_URL from environment with fallback to localhost:8000.
  * Automatically injects JWT Bearer token from localStorage if present.
  */
+import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 
 function getApiBase(): string {
   const configured = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
@@ -89,11 +90,45 @@ function extractApiErrorMessage(json: unknown, statusText: string): string {
   return statusText || "Request failed.";
 }
 
+async function _tryRefreshSupabaseToken(previousAuth?: string): Promise<string | null> {
+  if (typeof window === "undefined" || !isSupabaseConfigured()) return null;
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const existing = sessionData?.session?.access_token;
+    if (existing && `Bearer ${existing}` !== previousAuth) {
+      localStorage.setItem("anvix_token", existing);
+      return existing;
+    }
+    const { data: refreshedData } = await supabase.auth.refreshSession();
+    const refreshed = refreshedData?.session?.access_token;
+    if (refreshed) {
+      localStorage.setItem("anvix_token", refreshed);
+      return refreshed;
+    }
+  } catch {}
+  return null;
+}
+
+async function _fetchWithAuthRetry(
+  path: string,
+  buildInit: (authHeaders: Record<string, string>) => RequestInit
+): Promise<Response> {
+  const url = `${getApiBase()}${path}`;
+  const authHeaders = getAuthHeader();
+  const res = await fetch(url, buildInit(authHeaders));
+  if (res.status === 401) {
+    const freshToken = await _tryRefreshSupabaseToken(authHeaders["Authorization"]);
+    if (freshToken && `Bearer ${freshToken}` !== authHeaders["Authorization"]) {
+      return fetch(url, buildInit({ ...authHeaders, Authorization: `Bearer ${freshToken}` }));
+    }
+  }
+  return res;
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { body, headers, ...rest } = options;
-  const authHeaders = getAuthHeader();
 
-  const res = await fetch(`${getApiBase()}${path}`, {
+  const res = await _fetchWithAuthRetry(path, (authHeaders) => ({
     headers: {
       "Content-Type": "application/json",
       ...authHeaders,
@@ -101,7 +136,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     ...rest,
-  });
+  }));
 
   if (!res.ok) {
     let errMsg = res.statusText;
@@ -120,14 +155,13 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
 /** Upload a file (multipart/form-data with auth header). */
 async function upload<T>(path: string, formData: FormData): Promise<T> {
-  const authHeaders = getAuthHeader();
-  const res = await fetch(`${getApiBase()}${path}`, {
+  const res = await _fetchWithAuthRetry(path, (authHeaders) => ({
     method: "POST",
     headers: {
       ...authHeaders,
     },
     body: formData,
-  });
+  }));
 
   if (!res.ok) {
     let errMsg = res.statusText;
@@ -146,13 +180,12 @@ async function upload<T>(path: string, formData: FormData): Promise<T> {
 
 /** Download a binary file (e.g. DOCX/XLSX/PDF) with auth headers. */
 async function download(path: string): Promise<Blob> {
-  const authHeaders = getAuthHeader();
-  const res = await fetch(`${getApiBase()}${path}`, {
+  const res = await _fetchWithAuthRetry(path, (authHeaders) => ({
     method: "GET",
     headers: {
       ...authHeaders,
     },
-  });
+  }));
 
   if (!res.ok) {
     let errMsg = res.statusText;
