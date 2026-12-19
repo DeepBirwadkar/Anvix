@@ -152,6 +152,8 @@ export default function StudyWorkspacePage() {
 
   // YouTube state
   const [ytUrl, setYtUrl] = useState("");
+  const [ytTranscript, setYtTranscript] = useState("");
+  const [showManualTranscript, setShowManualTranscript] = useState(false);
   const [ytLoading, setYtLoading] = useState(false);
   const [ytResult, setYtResult] = useState<any>(null);
 
@@ -323,6 +325,7 @@ export default function StudyWorkspacePage() {
         url: ytUrl.trim(),
         provider: provider,
         user_id: user?.id || "",
+        transcript_text: ytTranscript.trim() || undefined,
       });
       setYtResult(res);
 
@@ -337,6 +340,14 @@ export default function StudyWorkspacePage() {
       }
     } catch (err: unknown) {
       const msg = extractErrorMessage(err);
+      if (
+        msg.includes("YOUTUBE_IP_BLOCKED") ||
+        msg.includes("NO_TRANSCRIPT_FOUND") ||
+        msg.includes("TRANSCRIPTS_DISABLED") ||
+        /blocking requests from your ip|cloud provider|paste the text below/i.test(msg)
+      ) {
+        setShowManualTranscript(true);
+      }
       if (msg.includes("UPGRADE_REQUIRED") || msg.includes("USAGE_LIMIT_REACHED") || msg.includes("403")) {
         setUpgradeReason({
           feature: "YouTube Lecture Analysis",
@@ -711,6 +722,30 @@ export default function StudyWorkspacePage() {
             >
               Analyze Video
             </Button>
+          </div>
+
+          <div className="max-w-2xl space-y-2">
+            <button
+              type="button"
+              onClick={() => setShowManualTranscript((v) => !v)}
+              className="text-xs font-bold text-[#1d1b2e] underline decoration-[#ffc53d] decoration-2 underline-offset-4 cursor-pointer"
+            >
+              {showManualTranscript ? "Hide manual transcript box" : "YouTube blocked cloud fetch? Paste transcript manually"}
+            </button>
+            {showManualTranscript && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-[#5b5670] font-medium">
+                  On YouTube click <strong>...more</strong> → <strong>Show transcript</strong>, copy the text, paste it here, and click <strong>Analyze Video</strong>.
+                </p>
+                <textarea
+                  rows={5}
+                  value={ytTranscript}
+                  onChange={(e) => setYtTranscript(e.target.value)}
+                  placeholder="Paste the YouTube lecture transcript here..."
+                  className="w-full p-3.5 rounded-xl bg-[#fffdf7] border-2 border-[#1d1b2e] text-[#1d1b2e] placeholder:text-[#5b5670] text-xs leading-relaxed focus:outline-none shadow-[0_2px_0_#1d1b2e] font-medium resize-y"
+                />
+              </div>
+            )}
           </div>
 
           {/* YouTube Analysis Output */}

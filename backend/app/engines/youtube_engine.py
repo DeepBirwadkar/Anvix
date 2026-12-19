@@ -3,9 +3,18 @@ YouTube Lecture Ingestion & Transcript Extraction Engine for Anvix.
 Extracts legally and technically available subtitles/transcripts using youtube-transcript-api.
 Provides structured learning synthesis with honest attribution.
 """
+import os
 import re
 from typing import Dict, Any, Optional
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled, NoTranscriptFound, VideoUnavailable
+import httpx
+from youtube_transcript_api import (
+    YouTubeTranscriptApi,
+    TranscriptsDisabled,
+    NoTranscriptFound,
+    VideoUnavailable,
+    IpBlocked,
+    RequestBlocked,
+)
 
 from app.services import ai_gateway
 
@@ -25,6 +34,35 @@ def extract_video_id(url_or_id: str) -> Optional[str]:
     return None
 
 
+def _build_transcript_api() -> YouTubeTranscriptApi:
+    proxy_url = (os.getenv("YOUTUBE_PROXY_URL") or "").strip()
+    if proxy_url:
+        try:
+            from youtube_transcript_api.proxies import GenericProxyConfig
+            return YouTubeTranscriptApi(
+                proxy_config=GenericProxyConfig(http_url=proxy_url, https_url=proxy_url)
+            )
+        except Exception:
+            pass
+    return YouTubeTranscriptApi()
+
+
+def _fetch_oembed_title(video_id: str) -> str:
+    try:
+        resp = httpx.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"},
+            timeout=3.0,
+        )
+        if resp.status_code == 200:
+            title = (resp.json().get("title") or "").strip()
+            if title:
+                return title
+    except Exception:
+        pass
+    return f"YouTube Lecture ({video_id})"
+
+
 def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
     """
     Fetches available spoken transcript using YouTubeTranscriptApi.
@@ -32,7 +70,7 @@ def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
     Compatible with youtube-transcript-api >= 0.6.x (instance-based API).
     """
     try:
-        ytt_api = YouTubeTranscriptApi()
+        ytt_api = _build_transcript_api()
         fetched = ytt_api.fetch(video_id, languages=["en", "en-US", "en-GB", "en-IN", "hi", "mr"])
         # .fetch() returns a FetchedTranscript object; convert to raw list of dicts
         transcript_list = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else list(fetched)
@@ -62,14 +100,14 @@ def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
         return {
             "success": False,
             "video_id": video_id,
-            "error": "Transcripts / closed captions are disabled by the creator for this video.",
+            "error": "Transcripts / closed captions are disabled by the creator for this video. You can paste the transcript manually below to generate notes.",
             "code": "TRANSCRIPTS_DISABLED"
         }
     except NoTranscriptFound:
         return {
             "success": False,
             "video_id": video_id,
-            "error": "No English, Hindi, or Marathi transcript found for this video.",
+            "error": "No English, Hindi, or Marathi transcript found for this video. You can paste the transcript manually below to generate notes.",
             "code": "NO_TRANSCRIPT_FOUND"
         }
     except VideoUnavailable:
@@ -79,18 +117,38 @@ def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
             "error": "This video is unavailable, private, or restricted.",
             "code": "VIDEO_UNAVAILABLE"
         }
-    except Exception as e:
+    except (IpBlocked, RequestBlocked):
         return {
             "success": False,
             "video_id": video_id,
-            "error": f"Could not retrieve video transcript: {str(e)}",
+            "error": "YouTube blocked automatic transcript requests from our cloud server IP. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
+            "code": "YOUTUBE_IP_BLOCKED"
+        }
+    except Exception as e:
+        raw_err = str(e)
+        if any(k in raw_err.lower() for k in ("blocking requests from your ip", "cloud provider", "ipblocked", "requestblocked")):
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "YouTube blocked automatic transcript requests from our cloud server IP. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
+                "code": "YOUTUBE_IP_BLOCKED"
+            }
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": f"Could not retrieve video transcript: {raw_err[:240]}",
             "code": "FETCH_ERROR"
         }
 
 
-def process_youtube_url(url: str, provider: str = "auto") -> Dict[str, Any]:
+def process_youtube_url(
+    url: str,
+    provider: str = "auto",
+    transcript_text: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Validates URL, extracts available transcript, and generates structured study material.
+    Validates URL, extracts available transcript (or uses user-supplied transcript),
+    and generates structured study material.
     """
     video_id = extract_video_id(url)
     if not video_id:
@@ -99,18 +157,33 @@ def process_youtube_url(url: str, provider: str = "auto") -> Dict[str, Any]:
             "error": "Invalid YouTube URL. Please provide a valid YouTube link (e.g., https://www.youtube.com/watch?v=... or https://youtu.be/...)."
         }
 
-    transcript_res = fetch_transcript_text(video_id)
-    if not transcript_res["success"]:
-        return {
-            "success": False,
-            "video_id": video_id,
-            "error": transcript_res["error"],
-            "code": transcript_res.get("code"),
-            "disclaimer": "Anvix only processes legally accessible video transcripts and metadata. Raw audio/video streaming is not performed."
-        }
+    manual_transcript = (transcript_text or "").strip()
+    if manual_transcript:
+        if len(manual_transcript) < 30:
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "Pasted transcript is too short. Please paste the full lecture transcript (at least 30 characters).",
+                "code": "TRANSCRIPT_TOO_SHORT",
+            }
+        raw_transcript = manual_transcript
+        word_count = len(raw_transcript.split())
+        duration_sec = 0
+    else:
+        transcript_res = fetch_transcript_text(video_id)
+        if not transcript_res["success"]:
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": transcript_res["error"],
+                "code": transcript_res.get("code"),
+                "disclaimer": "Anvix only processes legally accessible video transcripts and metadata. Raw audio/video streaming is not performed."
+            }
+        raw_transcript = transcript_res["full_text"]
+        word_count = transcript_res["word_count"]
+        duration_sec = transcript_res.get("duration_estimate_sec", 0)
 
-    raw_transcript = transcript_res["full_text"]
-    title = f"YouTube Lecture ({video_id})"
+    title = _fetch_oembed_title(video_id)
 
     # Run AI analysis
     analysis = ai_gateway.analyze_youtube_transcript(
@@ -131,6 +204,6 @@ def process_youtube_url(url: str, provider: str = "auto") -> Dict[str, Any]:
         "study_summary": analysis.get("study_summary", ""),
         "important_questions": analysis.get("important_questions", []),
         "revision_anchors": analysis.get("revision_anchors", []),
-        "word_count": transcript_res["word_count"],
-        "duration_sec": transcript_res.get("duration_estimate_sec", 0),
+        "word_count": word_count,
+        "duration_sec": duration_sec,
     }

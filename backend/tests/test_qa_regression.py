@@ -386,3 +386,55 @@ def test_supabase_es256_jwks_and_http_user_verification(monkeypatch):
     assert sb_user["email"] == "http@anvix.ai"
 
 
+def test_youtube_ip_block_and_manual_transcript_fallback(monkeypatch):
+    from youtube_transcript_api import IpBlocked
+    import app.engines.youtube_engine as yt_engine
+
+    class _BlockedApi:
+        def fetch(self, video_id, languages=None):
+            raise IpBlocked(video_id)
+
+    monkeypatch.setattr(yt_engine, "_build_transcript_api", lambda: _BlockedApi())
+    h = auth_headers("yt-student-1", "yt1@anvix.ai")
+
+    blocked_res = client.post(
+        "/api/docs/youtube",
+        json={"url": "https://www.youtube.com/watch?v=r59HdtdfBQs"},
+        headers=h,
+    )
+    assert blocked_res.status_code == 400
+    detail = blocked_res.json()["detail"]
+    assert "YOUTUBE_IP_BLOCKED" in detail
+    assert "jdepoix" not in detail
+
+    # Manual pasted transcript succeeds cleanly without hitting YouTube fetch
+    monkeypatch.setattr(yt_engine, "_fetch_oembed_title", lambda vid: "Operating Systems Lecture 1")
+    monkeypatch.setattr(
+        yt_engine.ai_gateway,
+        "analyze_youtube_transcript",
+        lambda transcript, video_title, video_id, provider="auto": {
+            "title": video_title,
+            "overview": "Process scheduling and context switching explained.",
+            "key_concepts": [{"title": "Context Switch", "explanation": "Saving PCB state."}],
+            "timestamp_notes": [],
+            "study_summary": "Summary of OS scheduling.",
+            "important_questions": [{"question": "What is a PCB?", "answer": "Process Control Block."}],
+            "revision_anchors": ["PCB"],
+        },
+    )
+    manual_res = client.post(
+        "/api/docs/youtube",
+        json={
+            "url": "https://www.youtube.com/watch?v=r59HdtdfBQs",
+            "transcript_text": "Today we learn operating system process scheduling, PCB, and context switching across CPU cores.",
+        },
+        headers=h,
+    )
+    assert manual_res.status_code == 200
+    body = manual_res.json()
+    assert body["success"] is True
+    assert body["title"] == "Operating Systems Lecture 1"
+    assert body["doc_id"]
+
+
+

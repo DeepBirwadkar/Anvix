@@ -145,6 +145,7 @@ class YouTubeRequest(BaseModel):
     user_id: Optional[str] = None
     url: str
     provider: Optional[str] = "auto"
+    transcript_text: Optional[str] = None
 
 
 class DocChatRequest(BaseModel):
@@ -691,7 +692,11 @@ def analyze_youtube(
     effective_user_id = _resolve_auth_user_id(current_user)
     usage_service.verify_entitlement(effective_user_id, "youtube")
 
-    result = youtube_engine.process_youtube_url(url=req.url, provider=req.provider or "auto")
+    result = youtube_engine.process_youtube_url(
+        url=req.url,
+        provider=req.provider or "auto",
+        transcript_text=req.transcript_text,
+    )
     if not result.get("success"):
         err_msg = result.get("error", "Could not retrieve video transcript.")
         err_code = result.get("code", "YOUTUBE_ERROR")
