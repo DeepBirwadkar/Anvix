@@ -27,7 +27,7 @@ from app.services.json_store import get_cache_path, load_json, save_json_atomic
 
 # ── Per-Request BYOK User Context & Storage ───────────────────────────────────
 _active_user_id: ContextVar[Optional[str]] = ContextVar("_active_user_id", default=None)
-VALID_PROVIDERS = ("auto", "groq", "openai", "grok", "custom")
+VALID_PROVIDERS = ("auto", "groq", "openai", "grok", "gemini", "custom")
 
 
 def set_active_user_id(user_id: Optional[str]) -> Token:
@@ -87,6 +87,7 @@ def get_user_api_summary(user_id: str) -> Dict[str, Any]:
     groq_k = (cfg.get("groq_api_key") or "").strip()
     openai_k = (cfg.get("openai_api_key") or "").strip()
     xai_k = (cfg.get("xai_api_key") or "").strip()
+    gemini_k = (cfg.get("gemini_api_key") or "").strip()
     custom_k = (cfg.get("custom_api_key") or "").strip()
     custom_url = (cfg.get("custom_base_url") or "").strip()
     return {
@@ -100,11 +101,14 @@ def get_user_api_summary(user_id: str) -> Dict[str, Any]:
         "xai_configured": bool(xai_k),
         "xai_preview": _mask_secret(xai_k),
         "xai_model": cfg.get("xai_model") or XAI_DEFAULT_MODEL,
+        "gemini_configured": bool(gemini_k),
+        "gemini_preview": _mask_secret(gemini_k),
+        "gemini_model": cfg.get("gemini_model") or GEMINI_DEFAULT_MODEL,
         "custom_configured": bool(custom_url and (custom_k or _is_local_url(custom_url))),
         "custom_preview": _mask_secret(custom_k),
         "custom_base_url": custom_url,
         "custom_model": cfg.get("custom_model") or "",
-        "using_custom_keys": bool(groq_k or openai_k or xai_k or custom_url),
+        "using_custom_keys": bool(groq_k or openai_k or xai_k or gemini_k or custom_url),
         "updated_at": cfg.get("updated_at"),
     }
 
@@ -146,6 +150,8 @@ def save_user_api_config(user_id: str, updates: Dict[str, Any]) -> Dict[str, Any
         "openai_model": (updates.get("openai_model") if updates.get("openai_model") is not None else prev.get("openai_model", "")).strip(),
         "xai_api_key": _merge_secret(prev.get("xai_api_key", ""), updates.get("xai_api_key")),
         "xai_model": (updates.get("xai_model") if updates.get("xai_model") is not None else prev.get("xai_model", "")).strip(),
+        "gemini_api_key": _merge_secret(prev.get("gemini_api_key", ""), updates.get("gemini_api_key")),
+        "gemini_model": (updates.get("gemini_model") if updates.get("gemini_model") is not None else prev.get("gemini_model", "")).strip(),
         "custom_base_url": custom_url,
         "custom_api_key": _merge_secret(prev.get("custom_api_key", ""), updates.get("custom_api_key")),
         "custom_model": (updates.get("custom_model") if updates.get("custom_model") is not None else prev.get("custom_model", "")).strip(),
@@ -187,6 +193,21 @@ def get_openai_key() -> str:
     return (os.getenv("OPENAI_API_KEY", "") or getattr(settings, "openai_api_key", "")).strip()
 
 
+def get_gemini_key() -> str:
+    cfg = get_user_api_config()
+    user_k = (cfg.get("gemini_api_key") or "").strip()
+    if user_k:
+        return user_k
+    custom_url = (cfg.get("custom_base_url") or "").lower()
+    if "generativelanguage.googleapis.com" in custom_url and (cfg.get("custom_api_key") or "").strip():
+        return (cfg.get("custom_api_key") or "").strip()
+    return (
+        os.getenv("GEMINI_API_KEY", "")
+        or os.getenv("GOOGLE_GEMINI_API_KEY", "")
+        or getattr(settings, "gemini_api_key", "")
+    ).strip()
+
+
 def get_custom_provider_config() -> Dict[str, str]:
     cfg = get_user_api_config()
     return {
@@ -204,12 +225,14 @@ def get_preferred_provider() -> str:
 XAI_BASE    = "https://api.x.ai/v1"
 GROQ_BASE   = "https://api.groq.com/openai/v1"
 OPENAI_BASE = "https://api.openai.com/v1"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 # ── Default Models ────────────────────────────────────────────────────────────
 XAI_DEFAULT_MODEL    = os.getenv("XAI_MODEL", "grok-beta")
 GROQ_DEFAULT_MODEL   = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 GROQ_FALLBACK_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+GEMINI_DEFAULT_MODEL = os.getenv("GEMINI_MODEL", getattr(settings, "gemini_model", "") or "gemini-2.5-flash")
 
 
 def get_groq_model() -> str:
@@ -224,6 +247,10 @@ def get_openai_model() -> str:
     return (get_user_api_config().get("openai_model") or "").strip() or OPENAI_DEFAULT_MODEL
 
 
+def get_gemini_model() -> str:
+    return (get_user_api_config().get("gemini_model") or "").strip() or GEMINI_DEFAULT_MODEL
+
+
 def get_configured_providers() -> List[Dict[str, Any]]:
     """
     Returns only the providers that have valid API keys set in user BYOK config or environment.
@@ -234,6 +261,7 @@ def get_configured_providers() -> List[Dict[str, Any]]:
     groq_k = get_groq_key()
     xai_k = get_xai_key()
     openai_k = get_openai_key()
+    gemini_k = get_gemini_key()
     custom_cfg = get_custom_provider_config()
     custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
 
@@ -253,13 +281,21 @@ def get_configured_providers() -> List[Dict[str, Any]]:
             "fast": True,
             "default": pref == "groq" or (pref == "auto" and not custom_ready)
         })
+    if gemini_k:
+        providers.append({
+            "id": "gemini",
+            "name": "Google Gemini",
+            "model": get_gemini_model(),
+            "fast": True,
+            "default": pref == "gemini" or (pref == "auto" and not groq_k and not custom_ready)
+        })
     if xai_k:
         providers.append({
             "id": "grok",
             "name": "xAI Grok",
             "model": get_xai_model(),
             "fast": False,
-            "default": pref == "grok" or (pref == "auto" and not groq_k and not custom_ready)
+            "default": pref == "grok" or (pref == "auto" and not groq_k and not gemini_k and not custom_ready)
         })
     if openai_k:
         providers.append({
@@ -267,7 +303,7 @@ def get_configured_providers() -> List[Dict[str, Any]]:
             "name": "OpenAI",
             "model": get_openai_model(),
             "fast": False,
-            "default": pref == "openai" or (pref == "auto" and not groq_k and not xai_k and not custom_ready)
+            "default": pref == "openai" or (pref == "auto" and not groq_k and not gemini_k and not xai_k and not custom_ready)
         })
     return providers
 
@@ -276,7 +312,7 @@ def is_available() -> bool:
     """Check if at least one AI provider is configured."""
     custom_cfg = get_custom_provider_config()
     custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
-    return bool(custom_ready or get_groq_key() or get_xai_key() or get_openai_key())
+    return bool(custom_ready or get_groq_key() or get_gemini_key() or get_xai_key() or get_openai_key())
 
 
 def provider_name() -> str:
@@ -406,6 +442,33 @@ def _call_custom(
     return data["choices"][0]["message"]["content"]
 
 
+def _call_gemini(
+    messages: List[Dict[str, Any]],
+    model: Optional[str] = None,
+    temperature: float = 0.6,
+    max_tokens: int = 1500,
+    api_key: Optional[str] = None,
+) -> str:
+    gemini_k = (api_key or get_gemini_key()).strip()
+    if not gemini_k:
+        raise RuntimeError("Gemini API key not configured. Add GEMINI_API_KEY in Profile -> API Keys or backend env.")
+    mdl = (model or get_gemini_model() or GEMINI_DEFAULT_MODEL).strip()
+    with httpx.Client(timeout=45.0) as client:
+        r = client.post(
+            f"{GEMINI_BASE}/openai/chat/completions",
+            headers={"Authorization": f"Bearer {gemini_k}", "Content-Type": "application/json"},
+            json={
+                "model": mdl,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+        )
+    r.raise_for_status()
+    data = r.json()
+    return data["choices"][0]["message"]["content"]
+
+
 def test_user_api_config(user_id: str, candidate: Dict[str, Any]) -> Dict[str, Any]:
     """Tests a candidate (or saved) BYOK configuration with a minimal ping prompt."""
     saved = get_user_api_config(user_id)
@@ -415,6 +478,8 @@ def test_user_api_config(user_id: str, candidate: Dict[str, Any]) -> Dict[str, A
             target = "custom"
         elif candidate.get("groq_api_key") or saved.get("groq_api_key"):
             target = "groq"
+        elif candidate.get("gemini_api_key") or saved.get("gemini_api_key"):
+            target = "gemini"
         elif candidate.get("openai_api_key") or saved.get("openai_api_key"):
             target = "openai"
         elif candidate.get("xai_api_key") or saved.get("xai_api_key"):
@@ -430,6 +495,13 @@ def test_user_api_config(user_id: str, candidate: Dict[str, Any]) -> Dict[str, A
             key = _merge_secret(saved.get("custom_api_key", ""), candidate.get("custom_api_key"))
             mdl = (candidate.get("custom_model") or saved.get("custom_model") or "gpt-4o-mini").strip()
             reply = _call_custom(ping, model=mdl, temperature=0.0, max_tokens=16, base_url=url, api_key=key)
+            used_model = mdl
+        elif target == "gemini":
+            key = _merge_secret(saved.get("gemini_api_key", ""), candidate.get("gemini_api_key")) or get_gemini_key()
+            mdl = (candidate.get("gemini_model") or saved.get("gemini_model") or GEMINI_DEFAULT_MODEL).strip()
+            if not key:
+                raise RuntimeError("Gemini API key is empty.")
+            reply = _call_gemini(ping, model=mdl, temperature=0.0, max_tokens=16, api_key=key)
             used_model = mdl
         elif target == "openai":
             key = _merge_secret(saved.get("openai_api_key", ""), candidate.get("openai_api_key")) or get_openai_key()
@@ -514,6 +586,7 @@ def chat_completion(
     custom_cfg = get_custom_provider_config()
     custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
     groq_k = get_groq_key()
+    gemini_k = get_gemini_key()
     xai_k = get_xai_key()
     openai_k = get_openai_key()
 
@@ -522,6 +595,11 @@ def chat_completion(
         if custom_ready:
             return _call_custom(full_messages, model, temperature, max_tokens)
         raise RuntimeError("Custom API endpoint is not configured in Profile -> API Keys.")
+
+    if provider == "gemini":
+        if gemini_k:
+            return _call_gemini(full_messages, model, temperature, max_tokens)
+        raise RuntimeError("Provider Gemini is not configured. Add GEMINI_API_KEY in Profile -> API Keys or backend .env.")
 
     if provider == "grok" or (provider == "xai"):
         if xai_k:
@@ -540,7 +618,7 @@ def chat_completion(
 
     # Auto routing: prioritize user's preferred_provider first, then fall back cleanly
     pref = get_preferred_provider()
-    default_order = ["custom", "groq", "grok", "openai"] if get_user_api_config().get("custom_base_url") else ["groq", "grok", "openai", "custom"]
+    default_order = ["custom", "groq", "gemini", "grok", "openai"] if get_user_api_config().get("custom_base_url") else ["groq", "gemini", "grok", "openai", "custom"]
     order = ([pref] + [p for p in default_order if p != pref]) if pref in default_order else default_order
 
     errors = []
@@ -550,6 +628,8 @@ def chat_completion(
                 return _call_custom(full_messages, model, temperature, max_tokens)
             if candidate == "groq" and groq_k:
                 return _call_groq(full_messages, model, temperature, max_tokens)
+            if candidate == "gemini" and gemini_k:
+                return _call_gemini(full_messages, model, temperature, max_tokens)
             if candidate == "grok" and xai_k:
                 return _call_xai(full_messages, model, temperature, max_tokens)
             if candidate == "openai" and openai_k:
@@ -1132,3 +1212,74 @@ Return ONLY valid JSON without code blocks."""
             "important_questions": [],
             "revision_anchors": []
         }
+
+
+def analyze_youtube_url_via_gemini(
+    youtube_url: str,
+    video_title: str = "YouTube Lecture",
+    video_id: str = "",
+    model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Uses Google Gemini's official YouTube file_uri support to analyze a public YouTube link
+    directly from cloud servers without scraping or cloud IP blocks.
+    """
+    gemini_k = get_gemini_key()
+    if not gemini_k:
+        raise RuntimeError("Gemini API key not configured.")
+    mdl = (model or get_gemini_model() or GEMINI_DEFAULT_MODEL).strip()
+
+    prompt = f"""You are Anvix Lecture Distiller. Analyze this public YouTube lecture video ('{video_title}', ID: {video_id}).
+Return ONLY valid JSON with:
+{{
+  "title": "{video_title}",
+  "disclaimer": "Analysis generated via Google Gemini directly from the public YouTube video URL.",
+  "overview": "2-3 sentence summary of the lecture",
+  "key_concepts": ["Concept 1", "Concept 2", "Concept 3"],
+  "timestamp_notes": [
+    {{"point": "Key insight or topic discussed in the lecture", "detail": "Clear explanation based on the video"}}
+  ],
+  "study_summary": "Clean structured markdown summary of the lecture content",
+  "important_questions": [
+    {{"question": "Exam-relevant question based on the lecture", "answer": "Answer grounded in the lecture"}}
+  ],
+  "revision_anchors": ["Anchor point 1", "Anchor point 2", "Anchor point 3"]
+}}"""
+
+    with httpx.Client(timeout=45.0) as client:
+        r = client.post(
+            f"{GEMINI_BASE}/models/{mdl}:generateContent",
+            params={"key": gemini_k},
+            headers={"Content-Type": "application/json"},
+            json={
+                "contents": [
+                    {
+                        "parts": [
+                            {"file_data": {"mime_type": "video/mp4", "file_uri": youtube_url}},
+                            {"text": prompt},
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.4,
+                    "maxOutputTokens": 2400,
+                    "responseMimeType": "application/json",
+                },
+            },
+        )
+    r.raise_for_status()
+    data = r.json()
+    raw = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [{}])[0]
+        .get("text", "")
+        .strip()
+    )
+    if not raw:
+        raise RuntimeError("Gemini returned an empty response for this YouTube video.")
+    clean = re.sub(r"^```(?:json)?\n?|\n?```$", "", raw).strip()
+    parsed = json.loads(clean)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Gemini returned unexpected JSON structure.")
+    return parsed

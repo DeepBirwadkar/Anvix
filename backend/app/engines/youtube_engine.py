@@ -175,6 +175,38 @@ def process_youtube_url(
             "error": "Invalid YouTube URL. Please provide a valid YouTube link (e.g., https://www.youtube.com/watch?v=... or https://youtu.be/...)."
         }
 
+    title = _fetch_oembed_title(video_id)
+
+    def _run_gemini_url_fallback() -> Optional[Dict[str, Any]]:
+        if not ai_gateway.get_gemini_key():
+            return None
+        try:
+            analysis = ai_gateway.analyze_youtube_url_via_gemini(
+                youtube_url=f"https://www.youtube.com/watch?v={video_id}",
+                video_title=title,
+                video_id=video_id,
+            )
+            summary_txt = str(analysis.get("study_summary") or analysis.get("overview") or "")
+            return {
+                "success": True,
+                "video_id": video_id,
+                "title": analysis.get("title", title),
+                "disclaimer": analysis.get(
+                    "disclaimer",
+                    "Analysis generated via Google Gemini directly from the public YouTube video URL.",
+                ),
+                "overview": analysis.get("overview", ""),
+                "key_concepts": analysis.get("key_concepts", []),
+                "timestamp_notes": analysis.get("timestamp_notes", []),
+                "study_summary": summary_txt,
+                "important_questions": analysis.get("important_questions", []),
+                "revision_anchors": analysis.get("revision_anchors", []),
+                "word_count": len(summary_txt.split()),
+                "duration_sec": 0,
+            }
+        except Exception:
+            return None
+
     manual_transcript = (transcript_text or "").strip()
     if manual_transcript:
         if len(manual_transcript) < 30:
@@ -188,20 +220,36 @@ def process_youtube_url(
         word_count = len(raw_transcript.split())
         duration_sec = 0
     else:
+        # On Vercel serverless without a proxy, YouTube blocks AWS IPs — use Gemini URL analysis directly if configured
+        if os.getenv("VERCEL") and not (os.getenv("YOUTUBE_PROXY_URL") or "").strip() and ai_gateway.get_gemini_key():
+            gemini_res = _run_gemini_url_fallback()
+            if gemini_res:
+                return gemini_res
+
         transcript_res = fetch_transcript_text(video_id)
         if not transcript_res["success"]:
+            err_code = transcript_res.get("code")
+            if err_code in ("YOUTUBE_IP_BLOCKED", "YOUTUBE_TIMEOUT", "NO_TRANSCRIPT_FOUND", "TRANSCRIPTS_DISABLED"):
+                gemini_res = _run_gemini_url_fallback()
+                if gemini_res:
+                    return gemini_res
+            err_msg = transcript_res["error"]
+            if err_code in ("YOUTUBE_IP_BLOCKED", "YOUTUBE_TIMEOUT") and not ai_gateway.get_gemini_key():
+                err_msg = (
+                    "YouTube blocks transcript downloads from Vercel cloud servers. "
+                    "To analyze YouTube links automatically without pasting text, add a free GEMINI_API_KEY in Profile -> My API Keys (or Vercel env), "
+                    "or paste the transcript below."
+                )
             return {
                 "success": False,
                 "video_id": video_id,
-                "error": transcript_res["error"],
-                "code": transcript_res.get("code"),
+                "error": err_msg,
+                "code": err_code,
                 "disclaimer": "Anvix only processes legally accessible video transcripts and metadata. Raw audio/video streaming is not performed."
             }
         raw_transcript = transcript_res["full_text"]
         word_count = transcript_res["word_count"]
         duration_sec = transcript_res.get("duration_estimate_sec", 0)
-
-    title = _fetch_oembed_title(video_id)
 
     # Run AI analysis
     analysis = ai_gateway.analyze_youtube_transcript(

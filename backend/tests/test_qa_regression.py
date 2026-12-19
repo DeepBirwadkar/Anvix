@@ -437,4 +437,58 @@ def test_youtube_ip_block_and_manual_transcript_fallback(monkeypatch):
     assert body["doc_id"]
 
 
+def test_youtube_link_only_auto_fallback_via_gemini_byok(monkeypatch):
+    from youtube_transcript_api import IpBlocked
+    import app.engines.youtube_engine as yt_engine
+
+    class _BlockedApi:
+        def fetch(self, video_id, languages=None):
+            raise IpBlocked(video_id)
+
+    monkeypatch.setattr(yt_engine, "_build_transcript_api", lambda: _BlockedApi())
+    monkeypatch.setattr(yt_engine, "_fetch_oembed_title", lambda vid: "CN Computer Networks")
+
+    captured = {}
+
+    def _fake_gemini_yt(youtube_url, video_title="YouTube Lecture", video_id="", model=None):
+        captured["key"] = yt_engine.ai_gateway.get_gemini_key()
+        captured["url"] = youtube_url
+        return {
+            "title": video_title,
+            "overview": "TCP/IP and OSI layers covered cleanly.",
+            "key_concepts": ["OSI Model", "TCP"],
+            "timestamp_notes": [{"point": "Transport", "detail": "TCP vs UDP"}],
+            "study_summary": "Complete networking lecture notes.",
+            "important_questions": [{"question": "Compare TCP and UDP", "answer": "Reliable vs fast."}],
+            "revision_anchors": ["7 Layers"],
+        }
+
+    monkeypatch.setattr(yt_engine.ai_gateway, "analyze_youtube_url_via_gemini", _fake_gemini_yt)
+
+    h_gemini = auth_headers("yt-gemini-user", "ytgem@anvix.ai")
+    save_gem = client.put(
+        "/api/user/api-keys",
+        json={"gemini_api_key": "AIzaTestKeyForYouTube1234", "gemini_model": "gemini-2.5-flash"},
+        headers=h_gemini,
+    )
+    assert save_gem.status_code == 200
+    assert save_gem.json()["config"]["gemini_configured"] is True
+    assert save_gem.json()["config"]["gemini_preview"] == "AIza••••1234"
+
+    # Link-only request (NO transcript_text!) succeeds via user's Gemini key even when YouTube blocks server IP
+    res = client.post(
+        "/api/docs/youtube",
+        json={"url": "https://youtu.be/PRp5Y543LN0"},
+        headers=h_gemini,
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["success"] is True
+    assert data["title"] == "CN Computer Networks"
+    assert captured["key"] == "AIzaTestKeyForYouTube1234"
+    assert captured["url"] == "https://www.youtube.com/watch?v=PRp5Y543LN0"
+
+    client.delete("/api/user/api-keys", headers=h_gemini)
+
+
 

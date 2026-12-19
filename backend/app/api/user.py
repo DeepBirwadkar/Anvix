@@ -485,6 +485,8 @@ class UserApiKeysRequest(BaseModel):
     openai_model: Optional[str] = None
     xai_api_key: Optional[str] = None
     xai_model: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    gemini_model: Optional[str] = None
     custom_base_url: Optional[str] = None
     custom_api_key: Optional[str] = None
     custom_model: Optional[str] = None

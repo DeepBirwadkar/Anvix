@@ -40,6 +40,9 @@ interface UserApiKeySummary {
   xai_configured: boolean;
   xai_preview: string;
   xai_model: string;
+  gemini_configured?: boolean;
+  gemini_preview?: string;
+  gemini_model?: string;
   custom_configured: boolean;
   custom_preview: string;
   custom_base_url: string;
@@ -83,6 +86,8 @@ export default function ProfilePage() {
   const [openaiModelInput, setOpenaiModelInput] = useState("gpt-4o-mini");
   const [xaiKeyInput, setXaiKeyInput] = useState("");
   const [xaiModelInput, setXaiModelInput] = useState("grok-beta");
+  const [geminiKeyInput, setGeminiKeyInput] = useState("");
+  const [geminiModelInput, setGeminiModelInput] = useState("gemini-2.5-flash");
   const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [customKeyInput, setCustomKeyInput] = useState("");
   const [customModelInput, setCustomModelInput] = useState("");
@@ -109,6 +114,7 @@ export default function ProfilePage() {
         setGroqModelInput(res.groq_model || "llama-3.3-70b-versatile");
         setOpenaiModelInput(res.openai_model || "gpt-4o-mini");
         setXaiModelInput(res.xai_model || "grok-beta");
+        setGeminiModelInput(res.gemini_model || "gemini-2.5-flash");
         setCustomBaseUrl(res.custom_base_url || "");
         setCustomModelInput(res.custom_model || "");
       }
@@ -441,6 +447,7 @@ export default function ProfilePage() {
                 >
                   <option value="auto">Auto (Use my configured keys first)</option>
                   <option value="groq">Groq (Fast LLaMA &amp; Vision)</option>
+                  <option value="gemini">Google Gemini (YouTube URL &amp; Multimodal)</option>
                   <option value="openai">OpenAI (GPT-4o / GPT-4o-mini)</option>
                   <option value="grok">xAI Grok</option>
                   <option value="custom">Custom OpenAI-Compatible Endpoint</option>
@@ -474,9 +481,8 @@ export default function ProfilePage() {
                   variant="secondary"
                   size="sm"
                   onClick={() => {
-                    setPreferredProvider("custom");
-                    setCustomBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai");
-                    setCustomModelInput("gemini-2.0-flash");
+                    setPreferredProvider("gemini");
+                    setGeminiModelInput("gemini-2.5-flash");
                   }}
                 >
                   Preset: Gemini
@@ -576,6 +582,32 @@ export default function ProfilePage() {
                 />
               </div>
 
+              {/* Google Gemini */}
+              <div className="p-4 rounded-2xl bg-[#fff7e8] border-2 border-[#1d1b2e] space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-display font-bold text-sm text-[#1d1b2e]">Google Gemini (YouTube URLs)</span>
+                  {apiSummary?.gemini_configured && (
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-[#2fb27a]/20 text-[#1d1b2e] border border-[#2fb27a]">
+                      Saved: {apiSummary.gemini_preview}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type={showKeys ? "text" : "password"}
+                  value={geminiKeyInput}
+                  onChange={(e) => setGeminiKeyInput(e.target.value)}
+                  placeholder={apiSummary?.gemini_configured ? "Leave blank to keep existing key" : "AIza... (aistudio.google.com/apikey)"}
+                  className="w-full h-10 px-3 rounded-xl bg-[#fffdf7] border-2 border-[#1d1b2e] text-xs font-mono text-[#1d1b2e]"
+                />
+                <input
+                  type="text"
+                  value={geminiModelInput}
+                  onChange={(e) => setGeminiModelInput(e.target.value)}
+                  placeholder="Model (e.g. gemini-2.5-flash)"
+                  className="w-full h-9 px-3 rounded-xl bg-[#fffdf7] border border-[#1d1b2e]/40 text-xs text-[#1d1b2e]"
+                />
+              </div>
+
               {/* Custom OpenAI-Compatible */}
               <div className="p-4 rounded-2xl bg-[#fff7e8] border-2 border-[#1d1b2e] space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -628,12 +660,14 @@ export default function ProfilePage() {
                       groq_model: groqModelInput.trim(),
                       openai_model: openaiModelInput.trim(),
                       xai_model: xaiModelInput.trim(),
+                      gemini_model: geminiModelInput.trim(),
                       custom_base_url: customBaseUrl.trim(),
                       custom_model: customModelInput.trim(),
                     };
                     if (groqKeyInput.trim()) payload.groq_api_key = groqKeyInput.trim();
                     if (openaiKeyInput.trim()) payload.openai_api_key = openaiKeyInput.trim();
                     if (xaiKeyInput.trim()) payload.xai_api_key = xaiKeyInput.trim();
+                    if (geminiKeyInput.trim()) payload.gemini_api_key = geminiKeyInput.trim();
                     if (customKeyInput.trim()) payload.custom_api_key = customKeyInput.trim();
 
                     const res = await api.put<{ success: boolean; config: UserApiKeySummary }>(
@@ -644,6 +678,7 @@ export default function ProfilePage() {
                     setGroqKeyInput("");
                     setOpenaiKeyInput("");
                     setXaiKeyInput("");
+                    setGeminiKeyInput("");
                     setCustomKeyInput("");
                     setApiNotice({
                       ok: true,
@@ -677,12 +712,14 @@ export default function ProfilePage() {
                       groq_model: groqModelInput.trim(),
                       openai_model: openaiModelInput.trim(),
                       xai_model: xaiModelInput.trim(),
+                      gemini_model: geminiModelInput.trim(),
                       custom_base_url: customBaseUrl.trim(),
                       custom_model: customModelInput.trim(),
                     };
                     if (groqKeyInput.trim()) payload.groq_api_key = groqKeyInput.trim();
                     if (openaiKeyInput.trim()) payload.openai_api_key = openaiKeyInput.trim();
                     if (xaiKeyInput.trim()) payload.xai_api_key = xaiKeyInput.trim();
+                    if (geminiKeyInput.trim()) payload.gemini_api_key = geminiKeyInput.trim();
                     if (customKeyInput.trim()) payload.custom_api_key = customKeyInput.trim();
 
                     const res = await api.post<{
@@ -734,6 +771,7 @@ export default function ProfilePage() {
                     setGroqKeyInput("");
                     setOpenaiKeyInput("");
                     setXaiKeyInput("");
+                    setGeminiKeyInput("");
                     setCustomKeyInput("");
                     setApiNotice({ ok: true, text: "Personal keys cleared. Reverted to platform defaults." });
                   } catch {

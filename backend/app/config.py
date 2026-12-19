@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     xai_api_key: str = ""
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
     vite_groq_api_key: str = ""
     google_cloud_vision_key: str = ""
 
