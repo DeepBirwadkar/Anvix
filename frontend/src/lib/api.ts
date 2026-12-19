@@ -6,12 +6,13 @@
 
 function getApiBase(): string {
   const configured = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
-  if (configured) return configured;
-  if (typeof window !== "undefined") {
-    const host = window.location.hostname;
-    if (host.endsWith(".vercel.app")) {
-      return "https://anvix-seven.vercel.app";
-    }
+  const isVercelHost =
+    typeof window !== "undefined" && window.location.hostname.endsWith(".vercel.app");
+  if (configured && !(isVercelHost && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured))) {
+    return configured;
+  }
+  if (isVercelHost) {
+    return "https://anvix-seven.vercel.app";
   }
   return "http://localhost:8000";
 }
