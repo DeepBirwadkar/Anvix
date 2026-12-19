@@ -99,6 +99,7 @@ async def _call_groq_vision(image_data_url: str, prompt: str) -> str:
     pref = ai_gateway.get_preferred_provider()
     custom_cfg = ai_gateway.get_custom_provider_config()
     openai_key = ai_gateway.get_openai_key()
+    gemini_key = ai_gateway.get_gemini_key()
 
     # If user explicitly chose custom or openai (or only has those configured), use them for Vision
     if pref == "custom" and custom_cfg["base_url"]:
@@ -106,6 +107,33 @@ async def _call_groq_vision(image_data_url: str, prompt: str) -> str:
         return await anyio.to_thread.run_sync(
             lambda: ai_gateway._call_custom(vision_messages, max_tokens=1200, temperature=0.4)
         )
+    if (pref in ("gemini", "auto") or not api_key) and gemini_key:
+        import anyio
+        from app.services.ai.providers import gemini as gemini_provider
+        b64_data = image_data_url.split(",", 1)[1] if "," in image_data_url else image_data_url
+        mime = "image/png"
+        if image_data_url.startswith("data:") and ";" in image_data_url:
+            mime = image_data_url[5:image_data_url.index(";")]
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: gemini_provider.call_chat(
+                    api_key=gemini_key,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "inline_data", "inline_data": {"mime_type": mime, "data": b64_data}},
+                        ],
+                    }],
+                    tier="capable",
+                    temperature=0.4,
+                    max_tokens=1200,
+                )
+            )
+            return res["content"].strip()
+        except Exception:
+            if not api_key and not openai_key:
+                raise
     if (pref == "openai" or not api_key) and openai_key:
         async with httpx.AsyncClient(timeout=35.0) as client:
             r = await client.post(
@@ -117,7 +145,7 @@ async def _call_groq_vision(image_data_url: str, prompt: str) -> str:
             return r.json()["choices"][0]["message"]["content"].strip()
 
     if not api_key:
-        raise RuntimeError("No Vision API key configured. Add a Groq, OpenAI, or Custom API key in Profile -> API Keys.")
+        raise RuntimeError("No Vision API key configured. Add a Gemini, Groq, OpenAI, or Custom API key in Profile -> API Keys.")
 
     payload = {
         "model": GROQ_VISION_MODELS[0],
@@ -457,23 +485,17 @@ async def teach_on_whiteboard(
         from app.services.ai_gateway import chat_completion
 
         user_msg = f"Create a custom visual whiteboard diagram and step-by-step explanation for: {topic_prompt}"
-        # Prefer fast non-reasoning model first so JSON is never truncated by hidden thinking tokens
-        for preferred_model in ("llama-3.3-70b-versatile", None):
-            try:
-                raw_reply = await anyio.to_thread.run_sync(
-                    lambda m=preferred_model: chat_completion(
-                        messages=[{"role": "user", "content": user_msg}],
-                        system_prompt=system_prompt,
-                        model=m,
-                        temperature=0.25,
-                        max_tokens=3200,
-                        raise_on_offline=True,
-                    )
-                )
-                lesson = _extract_lesson_json(raw_reply)
-                break
-            except Exception:
-                continue
+        raw_reply = await anyio.to_thread.run_sync(
+            lambda: chat_completion(
+                messages=[{"role": "user", "content": user_msg}],
+                system_prompt=system_prompt,
+                temperature=0.25,
+                max_tokens=3200,
+                raise_on_offline=True,
+                task_type="whiteboard",
+            )
+        )
+        lesson = _extract_lesson_json(raw_reply)
     except Exception:
         lesson = None
 

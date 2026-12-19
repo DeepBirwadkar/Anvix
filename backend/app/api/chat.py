@@ -89,6 +89,24 @@ def list_providers():
     return {"providers": ai_gateway.get_configured_providers()}
 
 
+@router.get("/ai-status")
+def get_ai_router_status():
+    """
+    Returns live Dual-AI Router status, primary/fallback defaults, task routing rules,
+    and per-provider RPM/TPM/daily quota telemetry (never exposes API keys).
+    """
+    from app.services.ai.config import get_primary_provider, get_fallback_provider, get_task_routing_table
+    from app.services.ai.usage import get_quota_snapshot
+
+    return {
+        "primary_provider": get_primary_provider(),
+        "fallback_provider": get_fallback_provider(),
+        "providers": ai_gateway.get_configured_providers(),
+        "task_routing": get_task_routing_table(),
+        "quota": get_quota_snapshot(),
+    }
+
+
 def _restore_session_from_supabase(session_id: Optional[str], target_id: str) -> Optional[Dict[str, Any]]:
     if not supabase:
         return None
@@ -377,8 +395,28 @@ def send_message(
             provider=provider,
             temperature=0.65,
             max_tokens=850,
+            task_type="fast_qa",
         )
-    except RuntimeError as e:
+    except Exception as e:
+        from app.services.ai.errors import AIErrorCode, AIProviderError
+        if isinstance(e, AIProviderError):
+            status_map = {
+                AIErrorCode.RATE_LIMITED: 429,
+                AIErrorCode.QUOTA_EXHAUSTED: 429,
+                AIErrorCode.API_TIMEOUT: 504,
+                AIErrorCode.API_KEY_MISSING: 503,
+                AIErrorCode.INVALID_API_KEY: 400,
+            }
+            raise HTTPException(
+                status_code=status_map.get(e.code, 502),
+                detail={
+                    "error": e.code,
+                    "message": e.message,
+                    "provider": e.provider,
+                    "model": e.model,
+                    "retryable": e.retryable,
+                },
+            )
         reply = f"Notice: AI provider not configured. Details: {e}"
 
     ai_msg_id = str(uuid.uuid4())
@@ -444,6 +482,7 @@ def send_message(
         "citations": citation_list,
         "user_message_id": user_msg_id,
         "assistant_message_id": ai_msg_id,
+        "ai_meta": ai_gateway.get_last_ai_meta(),
     }
 
 
@@ -503,8 +542,22 @@ def chat(
             provider=provider,
             temperature=0.65,
             max_tokens=850,
+            task_type="fast_qa",
         )
-    except RuntimeError as e:
+    except Exception as e:
+        from app.services.ai.errors import AIErrorCode, AIProviderError
+        if isinstance(e, AIProviderError):
+            status_map = {
+                AIErrorCode.RATE_LIMITED: 429,
+                AIErrorCode.QUOTA_EXHAUSTED: 429,
+                AIErrorCode.API_TIMEOUT: 504,
+                AIErrorCode.API_KEY_MISSING: 503,
+                AIErrorCode.INVALID_API_KEY: 400,
+            }
+            raise HTTPException(
+                status_code=status_map.get(e.code, 502),
+                detail={"error": e.code, "message": e.message, "provider": e.provider, "retryable": e.retryable},
+            )
         reply = f"Notice: AI provider not configured: {e}"
 
     ai_msg_id = str(uuid.uuid4())
@@ -517,7 +570,7 @@ def chat(
     session_record["updated_at"] = datetime.now(timezone.utc).isoformat()
     _save_persisted_chat()
 
-    return {"reply": reply, "session_id": session_id, "provider": provider, "citations": []}
+    return {"reply": reply, "session_id": session_id, "provider": provider, "citations": [], "ai_meta": ai_gateway.get_last_ai_meta()}
 
 
 @router.post("/voice")

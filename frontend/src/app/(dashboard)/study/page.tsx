@@ -143,6 +143,16 @@ export default function StudyWorkspacePage() {
   const [aiMode, setAiMode] = useState<string>("study");
 
   const [availableProviders, setAvailableProviders] = useState<ProviderItem[]>([]);
+  const [lastAiMeta, setLastAiMeta] = useState<{
+    provider?: string;
+    model?: string;
+    task_type?: string;
+    fallback_used?: boolean;
+    fallback_from?: string | null;
+    cache_hit?: boolean;
+    latency_ms?: number;
+  } | null>(null);
+  const [lastRetryAction, setLastRetryAction] = useState<(() => void) | null>(null);
   const [library, setLibrary] = useState<DocItem[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
 
@@ -331,6 +341,8 @@ export default function StudyWorkspacePage() {
         target_language: targetLanguage,
       });
       setYtResult(res);
+      if (res?.ai_meta) setLastAiMeta(res.ai_meta);
+      setLastRetryAction(null);
 
       // Register in library while keeping the rich translated output visible on this tab
       if (res?.doc_id) {
@@ -360,6 +372,7 @@ export default function StudyWorkspacePage() {
         setUpgradeModalOpen(true);
       } else {
         setErrorMsg(msg);
+        setLastRetryAction(() => () => handleYouTubeAnalyze());
       }
     } finally {
       setYtLoading(false);
@@ -378,13 +391,15 @@ export default function StudyWorkspacePage() {
     setErrorMsg(null);
 
     try {
-      const res = await api.post<{ summary: string }>("/api/docs/summarize", {
+      const res = await api.post<{ summary: string; ai_meta?: typeof lastAiMeta }>("/api/docs/summarize", {
         doc_id: selectedDocId,
         length: lenPref,
         provider: provider,
         user_id: user?.id || "",
       });
       setSummaryResult(res.summary);
+      if (res.ai_meta) setLastAiMeta(res.ai_meta);
+      setLastRetryAction(null);
       setActiveAction("summarize");
     } catch (err: unknown) {
       if ((err instanceof Error) && (err.message.includes("UPGRADE_REQUIRED") || err.message.includes("USAGE_LIMIT_REACHED") || err.message.includes("403"))) {
@@ -395,6 +410,7 @@ export default function StudyWorkspacePage() {
         setUpgradeModalOpen(true);
       } else {
         setErrorMsg(extractErrorMessage(err));
+        setLastRetryAction(() => () => runSummarize(lenPref));
       }
     } finally {
       setExecuting(false);
@@ -411,12 +427,14 @@ export default function StudyWorkspacePage() {
     setErrorMsg(null);
 
     try {
-      const res = await api.post<QuestionGenResult>("/api/docs/questions", {
+      const res = await api.post<QuestionGenResult & { ai_meta?: typeof lastAiMeta }>("/api/docs/questions", {
         doc_id: selectedDocId,
         provider: provider,
         user_id: user?.id || "",
       });
       setQuestionResult(res);
+      if (res.ai_meta) setLastAiMeta(res.ai_meta);
+      setLastRetryAction(null);
       setActiveAction("questions");
     } catch (err: unknown) {
       if ((err instanceof Error) && (err.message.includes("UPGRADE_REQUIRED") || err.message.includes("USAGE_LIMIT_REACHED") || err.message.includes("403"))) {
@@ -427,6 +445,7 @@ export default function StudyWorkspacePage() {
         setUpgradeModalOpen(true);
       } else {
         setErrorMsg(extractErrorMessage(err));
+        setLastRetryAction(() => () => runQuestions());
       }
     } finally {
       setExecuting(false);
@@ -443,13 +462,15 @@ export default function StudyWorkspacePage() {
     setErrorMsg(null);
 
     try {
-      const res = await api.post<{ result?: string; topics?: any[] }>("/api/docs/analyze", {
+      const res = await api.post<{ result?: string; topics?: any[]; ai_meta?: typeof lastAiMeta }>("/api/docs/analyze", {
         doc_id: selectedDocId,
         action: actionType,
         provider: provider,
         user_id: user?.id || "",
       });
       setAnalysisResult(res.result ? res.result : JSON.stringify(res.topics, null, 2));
+      if (res.ai_meta) setLastAiMeta(res.ai_meta);
+      setLastRetryAction(null);
       setActiveAction(actionType);
     } catch (err: unknown) {
       if ((err instanceof Error) && (err.message.includes("UPGRADE_REQUIRED") || err.message.includes("USAGE_LIMIT_REACHED") || err.message.includes("403"))) {
@@ -460,6 +481,7 @@ export default function StudyWorkspacePage() {
         setUpgradeModalOpen(true);
       } else {
         setErrorMsg(extractErrorMessage(err));
+        setLastRetryAction(() => () => runAnalysis(actionType));
       }
     } finally {
       setExecuting(false);
@@ -568,19 +590,57 @@ export default function StudyWorkspacePage() {
         </div>
       </div>
 
+      {lastAiMeta && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 rounded-2xl bg-[#fffdf7] border-2 border-[#1d1b2e] shadow-[0_2px_0_#1d1b2e] text-xs">
+          <div className="flex flex-wrap items-center gap-2 font-bold text-[#1d1b2e]">
+            <span className="w-2 h-2 rounded-full bg-[#2fb27a]" />
+            <span>
+              AI Provider: <span className="uppercase">{lastAiMeta.provider || "auto"}</span>
+              {lastAiMeta.model ? ` (${lastAiMeta.model})` : ""}
+            </span>
+            {lastAiMeta.fallback_used && (
+              <span className="px-2 py-0.5 rounded-lg bg-[#fff1c2] border border-[#1d1b2e] text-[11px]">
+                Fallback used{lastAiMeta.fallback_from ? `: ${lastAiMeta.fallback_from} → ${lastAiMeta.provider}` : ""}
+              </span>
+            )}
+            {lastAiMeta.cache_hit && (
+              <span className="px-2 py-0.5 rounded-lg bg-[#dcfce7] border border-[#2fb27a] text-[11px]">
+                Cached response
+              </span>
+            )}
+          </div>
+          {typeof lastAiMeta.latency_ms === "number" && (
+            <span className="text-[11px] font-mono text-[#5b5670]">{lastAiMeta.latency_ms}ms</span>
+          )}
+        </div>
+      )}
+
       {errorMsg && (
-        <div className="p-4 rounded-2xl bg-[#fee2e2] border-2 border-[#dc2626] text-[#dc2626] text-xs flex items-center justify-between shadow-[0_3px_0_#dc2626]">
+        <div className="p-4 rounded-2xl bg-[#fee2e2] border-2 border-[#dc2626] text-[#dc2626] text-xs flex items-center justify-between gap-3 shadow-[0_3px_0_#dc2626]">
           <div className="flex items-center gap-2.5 font-bold">
             <AlertCircle className="w-4 h-4 text-[#dc2626] shrink-0" />
             <span>{errorMsg}</span>
           </div>
-          <IconButton
-            variant="ghost"
-            size="sm"
-            icon={<X className="w-4 h-4 text-[#dc2626]" />}
-            onClick={() => setErrorMsg(null)}
-            aria-label="Dismiss error"
-          />
+          <div className="flex items-center gap-1.5 shrink-0">
+            {lastRetryAction && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => lastRetryAction()}
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+              >
+                Retry
+              </Button>
+            )}
+            <IconButton
+              variant="ghost"
+              size="sm"
+              icon={<X className="w-4 h-4 text-[#dc2626]" />}
+              onClick={() => { setErrorMsg(null); setLastRetryAction(null); }}
+              aria-label="Dismiss error"
+            />
+          </div>
         </div>
       )}
 

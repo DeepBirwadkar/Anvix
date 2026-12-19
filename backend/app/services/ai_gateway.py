@@ -27,7 +27,13 @@ from app.services.json_store import get_cache_path, load_json, save_json_atomic
 
 # ── Per-Request BYOK User Context & Storage ───────────────────────────────────
 _active_user_id: ContextVar[Optional[str]] = ContextVar("_active_user_id", default=None)
+_last_ai_meta: ContextVar[Optional[Dict[str, Any]]] = ContextVar("_last_ai_meta", default=None)
 VALID_PROVIDERS = ("auto", "groq", "openai", "grok", "gemini", "custom")
+
+
+def get_last_ai_meta() -> Optional[Dict[str, Any]]:
+    meta = _last_ai_meta.get()
+    return dict(meta) if isinstance(meta, dict) else None
 
 
 def set_active_user_id(user_id: Optional[str]) -> Token:
@@ -229,14 +235,20 @@ GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 # ── Default Models ────────────────────────────────────────────────────────────
 XAI_DEFAULT_MODEL    = os.getenv("XAI_MODEL", "grok-beta")
-GROQ_DEFAULT_MODEL   = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-GROQ_FALLBACK_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+GROQ_DEFAULT_MODEL   = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
 OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
 GEMINI_DEFAULT_MODEL = os.getenv("GEMINI_MODEL", getattr(settings, "gemini_model", "") or "gemini-2.5-flash")
 
 
 def get_groq_model() -> str:
-    return (get_user_api_config().get("groq_model") or "").strip() or GROQ_DEFAULT_MODEL
+    raw = (get_user_api_config().get("groq_model") or "").strip()
+    if raw:
+        return raw
+    env_m = (os.getenv("GROQ_MODEL") or getattr(settings, "groq_model", "") or "").strip()
+    if env_m and env_m not in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "llama3-8b-8192"):
+        return env_m
+    return GROQ_DEFAULT_MODEL
 
 
 def get_xai_model() -> str:
@@ -254,10 +266,16 @@ def get_gemini_model() -> str:
 def get_configured_providers() -> List[Dict[str, Any]]:
     """
     Returns only the providers that have valid API keys set in user BYOK config or environment.
+    Honors AI_PRIMARY_PROVIDER and AI_FALLBACK_PROVIDER ordering and exposes cooldown state.
     Never returns fake or unconfigured providers.
     """
+    from app.services.ai.config import get_primary_provider, get_fallback_provider
+    from app.services.ai.usage import get_provider_cooldown
+
     providers = []
     pref = get_preferred_provider()
+    primary_env = get_primary_provider()
+    fallback_env = get_fallback_provider()
     groq_k = get_groq_key()
     xai_k = get_xai_key()
     openai_k = get_openai_key()
@@ -265,46 +283,62 @@ def get_configured_providers() -> List[Dict[str, Any]]:
     custom_cfg = get_custom_provider_config()
     custom_ready = bool(custom_cfg["base_url"] and (custom_cfg["api_key"] or _is_local_url(custom_cfg["base_url"])))
 
+    entries: Dict[str, Dict[str, Any]] = {}
     if custom_ready:
-        providers.append({
+        entries["custom"] = {
             "id": "custom",
             "name": "Custom API",
             "model": custom_cfg["model"] or "custom-model",
             "fast": True,
-            "default": pref == "custom" or (pref == "auto" and bool(get_user_api_config().get("custom_base_url")))
-        })
-    if groq_k:
-        providers.append({
-            "id": "groq",
-            "name": "Groq LLaMA 3",
-            "model": get_groq_model(),
-            "fast": True,
-            "default": pref == "groq" or (pref == "auto" and not custom_ready)
-        })
+            "role": "custom",
+            "cooldown": get_provider_cooldown("custom"),
+        }
     if gemini_k:
-        providers.append({
+        entries["gemini"] = {
             "id": "gemini",
             "name": "Google Gemini",
             "model": get_gemini_model(),
             "fast": True,
-            "default": pref == "gemini" or (pref == "auto" and not groq_k and not custom_ready)
-        })
+            "role": "primary" if primary_env == "gemini" else ("fallback" if fallback_env == "gemini" else "secondary"),
+            "cooldown": get_provider_cooldown("gemini"),
+        }
+    if groq_k:
+        entries["groq"] = {
+            "id": "groq",
+            "name": "Groq",
+            "model": get_groq_model(),
+            "fast": True,
+            "role": "primary" if primary_env == "groq" else ("fallback" if fallback_env == "groq" else "secondary"),
+            "cooldown": get_provider_cooldown("groq"),
+        }
     if xai_k:
-        providers.append({
+        entries["grok"] = {
             "id": "grok",
             "name": "xAI Grok",
             "model": get_xai_model(),
             "fast": False,
-            "default": pref == "grok" or (pref == "auto" and not groq_k and not gemini_k and not custom_ready)
-        })
+            "role": "secondary",
+            "cooldown": get_provider_cooldown("grok"),
+        }
     if openai_k:
-        providers.append({
+        entries["openai"] = {
             "id": "openai",
             "name": "OpenAI",
             "model": get_openai_model(),
             "fast": False,
-            "default": pref == "openai" or (pref == "auto" and not groq_k and not gemini_k and not xai_k and not custom_ready)
-        })
+            "role": "secondary",
+            "cooldown": get_provider_cooldown("openai"),
+        }
+
+    order = []
+    for key in (pref if pref != "auto" else "", "custom" if custom_ready else "", primary_env, fallback_env, "gemini", "groq", "grok", "openai"):
+        if key and key in entries and key not in order:
+            order.append(key)
+
+    for idx, key in enumerate(order):
+        item = dict(entries[key])
+        item["default"] = (pref == key) or (pref == "auto" and idx == 0)
+        providers.append(item)
     return providers
 
 
@@ -565,7 +599,7 @@ def test_user_api_config(user_id: str, candidate: Dict[str, Any]) -> Dict[str, A
 
 # ── Unified Chat Completion ───────────────────────────────────────────────────
 
-def chat_completion(
+def chat_completion_with_meta(
     messages: List[Dict[str, str]],
     system_prompt: Optional[str] = None,
     provider: Optional[str] = "auto",
@@ -573,11 +607,16 @@ def chat_completion(
     temperature: float = 0.65,
     max_tokens: int = 1200,
     raise_on_offline: bool = False,
-) -> str:
+    task_type: str = "general_chat",
+    use_cache: Optional[bool] = None,
+) -> Dict[str, Any]:
     """
-    Executes a chat completion across Custom, Groq, Grok (xAI), or OpenAI.
-    Honors per-request BYOK user keys & preferred provider before platform defaults.
+    Executes a completion through the Central Dual-AI Router (Gemini + Groq + optional BYOK),
+    returning text content along with provider/model/fallback/cache/token metadata.
     """
+    from app.services.ai.errors import AIErrorCode, AIProviderError
+    from app.services.ai.router import route_completion
+
     full_messages = []
     if system_prompt:
         full_messages.append({"role": "system", "content": system_prompt})
@@ -590,73 +629,105 @@ def chat_completion(
     xai_k = get_xai_key()
     openai_k = get_openai_key()
 
-    # Specific provider requested
-    if provider == "custom":
-        if custom_ready:
-            return _call_custom(full_messages, model, temperature, max_tokens)
-        raise RuntimeError("Custom API endpoint is not configured in Profile -> API Keys.")
+    legacy_callers = {}
+    if custom_ready:
+        legacy_callers["custom"] = lambda: {"content": _call_custom(full_messages, model, temperature, max_tokens), "provider": "custom", "model": custom_cfg.get("model") or "custom"}
+    if xai_k:
+        legacy_callers["grok"] = lambda: {"content": _call_xai(full_messages, model, temperature, max_tokens), "provider": "grok", "model": get_xai_model()}
+    if openai_k:
+        legacy_callers["openai"] = lambda: {"content": _call_openai(full_messages, model, temperature, max_tokens), "provider": "openai", "model": get_openai_model()}
 
-    if provider == "gemini":
-        if gemini_k:
-            return _call_gemini(full_messages, model, temperature, max_tokens)
-        raise RuntimeError("Provider Gemini is not configured. Add GEMINI_API_KEY in Profile -> API Keys or backend .env.")
+    try:
+        res = route_completion(
+            messages=full_messages,
+            task_type=task_type,
+            requested_provider=provider,
+            requested_model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            user_id=_active_user_id.get(),
+            user_preferred_provider=get_preferred_provider(),
+            provider_keys={
+                "gemini": gemini_k,
+                "groq": groq_k,
+                "xai": xai_k,
+                "openai": openai_k,
+                "custom_ready": "1" if custom_ready else "",
+            },
+            provider_models={
+                "gemini": (get_user_api_config().get("gemini_model") or "").strip(),
+                "groq": (get_user_api_config().get("groq_model") or "").strip(),
+            },
+            legacy_callers=legacy_callers,
+            use_cache=use_cache,
+        )
+        _last_ai_meta.set({k: v for k, v in res.items() if k != "content"})
+        return res
+    except AIProviderError as err:
+        _last_ai_meta.set({
+            "provider": err.provider,
+            "model": err.model,
+            "task_type": task_type,
+            "error": err.code,
+            "cache_hit": False,
+            "fallback_used": False,
+        })
+        if raise_on_offline:
+            raise
+        if is_available() and err.code != AIErrorCode.API_KEY_MISSING:
+            raise
 
-    if provider == "grok" or (provider == "xai"):
-        if xai_k:
-            return _call_xai(full_messages, model, temperature, max_tokens)
-        raise RuntimeError("Provider Grok (xAI) is not configured. Add XAI_API_KEY in Profile -> API Keys or backend .env.")
-
-    if provider == "openai":
-        if openai_k:
-            return _call_openai(full_messages, model, temperature, max_tokens)
-        raise RuntimeError("Provider OpenAI is not configured. Add OPENAI_API_KEY in Profile -> API Keys or backend .env.")
-
-    if provider == "groq":
-        if groq_k:
-            return _call_groq(full_messages, model, temperature, max_tokens)
-        raise RuntimeError("Provider Groq is not configured. Add GROQ_API_KEY in Profile -> API Keys or backend .env.")
-
-    # Auto routing: prioritize user's preferred_provider first, then fall back cleanly
-    pref = get_preferred_provider()
-    default_order = ["custom", "groq", "gemini", "grok", "openai"] if get_user_api_config().get("custom_base_url") else ["groq", "gemini", "grok", "openai", "custom"]
-    order = ([pref] + [p for p in default_order if p != pref]) if pref in default_order else default_order
-
-    errors = []
-    for candidate in order:
-        try:
-            if candidate == "custom" and custom_ready:
-                return _call_custom(full_messages, model, temperature, max_tokens)
-            if candidate == "groq" and groq_k:
-                return _call_groq(full_messages, model, temperature, max_tokens)
-            if candidate == "gemini" and gemini_k:
-                return _call_gemini(full_messages, model, temperature, max_tokens)
-            if candidate == "grok" and xai_k:
-                return _call_xai(full_messages, model, temperature, max_tokens)
-            if candidate == "openai" and openai_k:
-                return _call_openai(full_messages, model, temperature, max_tokens)
-        except Exception as e:
-            errors.append(f"{candidate} error: {e}")
-
-    if not is_available():
-        print("[ai_gateway] Notice: No AI provider configured.")
-    else:
-        print(f"[ai_gateway] Cloud providers unavailable: {'; '.join(errors)}")
-
-    if raise_on_offline:
-        raise RuntimeError("Cloud AI providers unavailable: " + ("; ".join(errors) or "not configured"))
-
-    # Grounded fallback if document context is present
+    # Grounded local offline fallback ONLY when no provider keys are configured and raise_on_offline=False
     if system_prompt and "SOURCE EXCERPTS:" in system_prompt:
         excerpts_part = system_prompt.split("SOURCE EXCERPTS:")[-1].strip()
         if excerpts_part and not excerpts_part.startswith("[No matching"):
             clean_ex = re.sub(r'\[Source:[^\]]+\]', '', excerpts_part).strip()
             lines = [l.strip() for l in clean_ex.split('\n') if len(l.strip()) > 15]
             summary_snippet = " ".join(lines[:3]) if lines else clean_ex[:350]
-            return f"Based on the provided study material:\n\n{summary_snippet}\n\n*(Grounded response directly extracted from study material)*"
+            return {
+                "content": f"Based on the provided study material:\n\n{summary_snippet}\n\n*(Grounded response directly extracted from study material)*",
+                "provider": "offline",
+                "model": "extractive",
+                "task_type": task_type,
+                "cache_hit": False,
+                "fallback_used": False,
+            }
 
-    # Conversational fallback
     last_msg = full_messages[-1]["content"] if full_messages else "hello"
-    return f"I have received your study query: '{last_msg}'. Cloud AI reasoning is currently offline. Add a valid GROQ_API_KEY or OPENAI_API_KEY to your backend .env file to enable live multi-turn cloud responses."
+    return {
+        "content": f"I have received your study query: '{last_msg}'. Cloud AI reasoning is currently offline. Add a valid GEMINI_API_KEY or GROQ_API_KEY to your backend environment or Profile -> My API Keys.",
+        "provider": "offline",
+        "model": "none",
+        "task_type": task_type,
+        "cache_hit": False,
+        "fallback_used": False,
+    }
+
+
+def chat_completion(
+    messages: List[Dict[str, str]],
+    system_prompt: Optional[str] = None,
+    provider: Optional[str] = "auto",
+    model: Optional[str] = None,
+    temperature: float = 0.65,
+    max_tokens: int = 1200,
+    raise_on_offline: bool = False,
+    task_type: str = "general_chat",
+    use_cache: Optional[bool] = None,
+) -> str:
+    """Backward-compatible chat_completion returning text while populating get_last_ai_meta()."""
+    res = chat_completion_with_meta(
+        messages=messages,
+        system_prompt=system_prompt,
+        provider=provider,
+        model=model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        raise_on_offline=raise_on_offline,
+        task_type=task_type,
+        use_cache=use_cache,
+    )
+    return res["content"]
 
 
 # ── AI Mode Prompts ───────────────────────────────────────────────────────────
@@ -685,6 +756,14 @@ def generate_structured(
 ) -> str:
     """Generate structured response based on specified academic mode."""
     system_prompt = system_override or MODE_SYSTEM_PROMPTS.get(mode, MODE_SYSTEM_PROMPTS["study"])
+    task_map = {
+        "deep": "complex_document_analysis",
+        "exam": "important_questions",
+        "revision": "quick_revision",
+        "summary": "long_summary",
+        "tutor": "concept_explanation",
+        "study": "concept_explanation",
+    }
     messages = [{"role": "user", "content": prompt}]
     return chat_completion(
         messages=messages,
@@ -692,6 +771,7 @@ def generate_structured(
         provider=provider,
         temperature=0.4 if mode in ("exam", "summary") else 0.6,
         max_tokens=max_tokens,
+        task_type=task_map.get(mode, "concept_explanation"),
     )
 
 
@@ -910,6 +990,8 @@ You must strictly follow this exact 8-part Markdown structure:
 
 Ground every detail directly in the provided material. Do not fabricate unsupported claims."""
 
+    from app.services.ai.errors import AIProviderError
+    task_t = "short_summary" if length_preference == "short" else "long_summary"
     try:
         return chat_completion(
             messages=[{"role": "user", "content": prompt}],
@@ -918,7 +1000,13 @@ Ground every detail directly in the provided material. Do not fabricate unsuppor
             temperature=0.3,
             max_tokens=2200,
             raise_on_offline=True,
+            task_type=task_t,
         )
+    except AIProviderError as e:
+        if is_available():
+            raise
+        print(f"[ai_gateway] Offline summary ({e}), using grounded extractive fallback.")
+        return _extractive_summarize(text, doc_name, length_preference)
     except Exception as e:
         print(f"[ai_gateway] Cloud summary failed ({e}), using grounded extractive fallback.")
         return _extractive_summarize(text, doc_name, length_preference)
@@ -1007,6 +1095,7 @@ Return ONLY valid JSON matching this exact structure:
 }}
 Ensure the JSON is completely valid, closed, and contains no Markdown ticks around it."""
 
+    from app.services.ai.errors import AIProviderError
     try:
         raw_response = chat_completion(
             messages=[{"role": "user", "content": prompt}],
@@ -1015,6 +1104,7 @@ Ensure the JSON is completely valid, closed, and contains no Markdown ticks arou
             temperature=0.3,
             max_tokens=3000,
             raise_on_offline=True,
+            task_type="important_questions",
         )
 
         clean_json = raw_response.strip()
@@ -1023,6 +1113,11 @@ Ensure the JSON is completely valid, closed, and contains no Markdown ticks arou
             clean_json = re.sub(r"\n?```$", "", clean_json)
 
         return json.loads(clean_json)
+    except AIProviderError as e:
+        if is_available():
+            raise
+        print(f"[ai_gateway] Offline question gen ({e}), using grounded extractive fallback.")
+        return _extractive_generate_questions(text, doc_name)
     except Exception as e:
         print(f"[ai_gateway] Cloud question gen failed ({e}), using grounded extractive fallback.")
         return _extractive_generate_questions(text, doc_name)
@@ -1050,6 +1145,7 @@ Requirements:
         provider=provider,
         temperature=0.6,
         max_tokens=1500,
+        task_type="concept_explanation",
     )
 
 
@@ -1075,6 +1171,7 @@ Structure:
         provider=provider,
         temperature=0.4,
         max_tokens=1800,
+        task_type="detailed_study_notes",
     )
 
 
@@ -1105,6 +1202,7 @@ Return ONLY valid JSON:
             temperature=0.3,
             max_tokens=1500,
             raise_on_offline=True,
+            task_type="complex_document_analysis",
         )
     except Exception:
         return [{"topic": doc_name, "priority": "High", "estimated_marks_weight": "8-12 marks", "summary": f"Core concepts extracted from {doc_name}.", "key_terms": []}]
@@ -1140,6 +1238,7 @@ Structure your comparative analysis:
         provider=provider,
         temperature=0.4,
         max_tokens=2000,
+        task_type="complex_document_analysis",
     )
 
 
@@ -1223,6 +1322,8 @@ Analyze this transcript thoroughly and return valid JSON with:
 }}
 Return ONLY valid JSON without code blocks."""
 
+    from app.services.ai.errors import AIProviderError
+    yt_task = "translation" if (target_language or "English").strip().lower() not in ("original", "auto", "same") else "detailed_study_notes"
     try:
         raw = chat_completion(
             messages=[{"role": "user", "content": prompt}],
@@ -1231,7 +1332,12 @@ Return ONLY valid JSON without code blocks."""
             temperature=0.4,
             max_tokens=2800,
             raise_on_offline=True,
+            task_type=yt_task,
         )
+    except AIProviderError:
+        if is_available():
+            raise
+        return _parse_url_analysis_json("", video_title, fallback_disclaimer, transcript, target_language)
     except Exception:
         return _parse_url_analysis_json("", video_title, fallback_disclaimer, transcript, target_language)
     return _parse_url_analysis_json(raw, video_title, fallback_disclaimer, transcript, target_language)
@@ -1275,6 +1381,7 @@ Extract ALL key information, translate if needed, and return ONLY valid JSON wit
   "revision_anchors": ["Key takeaway 1", "Key takeaway 2", "Key takeaway 3"]
 }}"""
 
+    from app.services.ai.errors import AIProviderError
     try:
         raw = chat_completion(
             messages=[{"role": "user", "content": prompt}],
@@ -1283,7 +1390,12 @@ Extract ALL key information, translate if needed, and return ONLY valid JSON wit
             temperature=0.35,
             max_tokens=3000,
             raise_on_offline=True,
+            task_type="translation",
         )
+    except AIProviderError:
+        if is_available():
+            raise
+        return _parse_url_analysis_json("", page_title, fallback_disclaimer, text, target_language)
     except Exception:
         return _parse_url_analysis_json("", page_title, fallback_disclaimer, text, target_language)
     return _parse_url_analysis_json(raw, page_title, fallback_disclaimer, text, target_language)
@@ -1297,12 +1409,16 @@ def analyze_youtube_url_via_gemini(
     target_language: str = "English",
 ) -> Dict[str, Any]:
     """
-    Uses Google Gemini's official YouTube file_uri support to analyze a public YouTube link
-    directly from cloud servers without scraping or cloud IP blocks.
+    Uses Google Gemini's official YouTube file_uri support via the centralized Gemini adapter,
+    recording token usage & cache/telemetry without fabricating missing transcripts.
     """
+    from app.services.ai import usage as ai_usage
+    from app.services.ai.errors import AIErrorCode, AIProviderError
+    from app.services.ai.providers import gemini as gemini_provider
+
     gemini_k = get_gemini_key()
     if not gemini_k:
-        raise RuntimeError("Gemini API key not configured.")
+        raise AIProviderError("Gemini API key not configured.", provider="gemini", code=AIErrorCode.API_KEY_MISSING)
     mdl = (model or get_gemini_model() or GEMINI_DEFAULT_MODEL).strip()
     lang_note = _language_instruction(target_language)
 
@@ -1326,39 +1442,49 @@ Return ONLY valid JSON with:
   "revision_anchors": ["Anchor point 1", "Anchor point 2", "Anchor point 3"]
 }}"""
 
-    with httpx.Client(timeout=45.0) as client:
-        r = client.post(
-            f"{GEMINI_BASE}/models/{mdl}:generateContent",
-            params={"key": gemini_k},
-            headers={"Content-Type": "application/json"},
-            json={
-                "contents": [
-                    {
-                        "parts": [
-                            {"file_data": {"mime_type": "video/mp4", "file_uri": youtube_url}},
-                            {"text": prompt},
-                        ]
-                    }
+    t0 = time.monotonic()
+    res = gemini_provider.call_chat(
+        api_key=gemini_k,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "file_data", "file_data": {"mime_type": "video/mp4", "file_uri": youtube_url}},
+                    {"type": "text", "text": prompt},
                 ],
-                "generationConfig": {
-                    "temperature": 0.4,
-                    "maxOutputTokens": 2800,
-                    "responseMimeType": "application/json",
-                },
-            },
-        )
-    r.raise_for_status()
-    data = r.json()
-    raw = (
-        data.get("candidates", [{}])[0]
-        .get("content", {})
-        .get("parts", [{}])[0]
-        .get("text", "")
-        .strip()
+            }
+        ],
+        model=mdl,
+        tier="capable",
+        temperature=0.4,
+        max_tokens=2800,
+        response_mime_type="application/json",
     )
-    if not raw:
-        raise RuntimeError("Gemini returned an empty response for this YouTube video.")
-    clean = re.sub(r"^```(?:json)?\n?|\n?```$", "", raw).strip()
+    latency_ms = round((time.monotonic() - t0) * 1000)
+    ai_usage.record_usage_event(
+        user_id=_active_user_id.get(),
+        provider="gemini",
+        model=res.get("model") or mdl,
+        task_type="youtube_url",
+        input_tokens=int(res.get("input_tokens") or 0),
+        output_tokens=int(res.get("output_tokens") or 0),
+        status="success",
+        cache_hit=False,
+        fallback_used=False,
+        latency_ms=latency_ms,
+    )
+    _last_ai_meta.set({
+        "provider": "gemini",
+        "model": res.get("model") or mdl,
+        "task_type": "youtube_url",
+        "input_tokens": int(res.get("input_tokens") or 0),
+        "output_tokens": int(res.get("output_tokens") or 0),
+        "cache_hit": False,
+        "fallback_used": False,
+        "fallback_from": None,
+        "latency_ms": latency_ms,
+    })
+    clean = re.sub(r"^```(?:json)?\n?|\n?```$", "", res["content"]).strip()
     parsed = json.loads(clean)
     if not isinstance(parsed, dict):
         raise RuntimeError("Gemini returned unexpected JSON structure.")

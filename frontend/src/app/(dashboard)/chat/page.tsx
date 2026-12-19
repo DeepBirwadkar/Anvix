@@ -78,6 +78,19 @@ export default function ChatPage() {
   const [error, setError] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [mode, setMode] = useState<string>("study");
+  const [provider, setProvider] = useState<string>("auto");
+  const [aiStatusInfo, setAiStatusInfo] = useState<{
+    online: boolean;
+    label: string;
+    providers: Array<{ id: string; name: string; model: string; role?: string }>;
+  }>({ online: true, label: "Auto Router", providers: [] });
+  const [lastAiMeta, setLastAiMeta] = useState<{
+    provider?: string;
+    model?: string;
+    fallback_used?: boolean;
+    fallback_from?: string | null;
+    cache_hit?: boolean;
+  } | null>(null);
   const [useRag, setUseRag] = useState<boolean>(true);
 
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -103,6 +116,33 @@ export default function ChatPage() {
     if (topicParam) {
       setInput(`Explain ${topicParam} step-by-step with exam highlights.`);
     }
+  }, []);
+
+  // Load AI router status & configured providers
+  useEffect(() => {
+    api
+      .get<{
+        primary_provider?: string;
+        fallback_provider?: string;
+        providers?: Array<{ id: string; name: string; model: string; role?: string }>;
+      }>("/api/chat/ai-status")
+      .then((res) => {
+        const list = res?.providers || [];
+        if (list.length > 0) {
+          setAiStatusInfo({
+            online: true,
+            label: `${list[0].name} (${list[0].model})`,
+            providers: list,
+          });
+        } else {
+          setAiStatusInfo({
+            online: false,
+            label: "Offline (No API key)",
+            providers: [],
+          });
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Load chat history from server on mount and when authenticated user changes
@@ -165,16 +205,27 @@ export default function ChatPage() {
         session_id: string;
         provider?: string;
         citations?: Citation[];
+        ai_meta?: {
+          provider?: string;
+          model?: string;
+          fallback_used?: boolean;
+          fallback_from?: string | null;
+          cache_hit?: boolean;
+        } | null;
       }>("/api/chat/message", {
         user_id: user?.id || "guest",
         message: textToSend,
         session_id: sessionId,
+        provider: provider,
         use_rag: useRag,
         mode: mode,
       });
 
       if (data.session_id) {
         setSessionId(data.session_id);
+      }
+      if (data.ai_meta) {
+        setLastAiMeta(data.ai_meta);
       }
 
       const aiMsg: Message = {
@@ -234,19 +285,40 @@ export default function ChatPage() {
               <h1 className="text-base sm:text-lg font-display font-bold text-[#1d1b2e] tracking-tight">
                 AI Learning Assistant
               </h1>
-              <span className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#2fb27a]/20 text-[#1d1b2e] border-2 border-[#2fb27a]">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#2fb27a] animate-pulse" />
-                <span>Online</span>
+              <span className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border-2 ${
+                aiStatusInfo.online
+                  ? "bg-[#2fb27a]/20 text-[#1d1b2e] border-[#2fb27a]"
+                  : "bg-red-100 text-red-800 border-red-400"
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${aiStatusInfo.online ? "bg-[#2fb27a] animate-pulse" : "bg-red-600"}`} />
+                <span>{lastAiMeta?.provider ? `${lastAiMeta.provider.toUpperCase()}${lastAiMeta.fallback_used ? " (Fallback)" : ""}` : aiStatusInfo.label}</span>
               </span>
             </div>
             <p className="text-xs text-[#5b5670] hidden sm:block font-medium">
-              Adaptive reasoning &bull; MSBTE K-Scheme Grounded
+              {lastAiMeta?.fallback_used && lastAiMeta.fallback_from
+                ? `Switched from ${lastAiMeta.fallback_from} → ${lastAiMeta.provider} automatically`
+                : "Adaptive reasoning • Gemini + Groq Dual Router"}
             </p>
           </div>
         </div>
 
-        {/* Toolbar: Mode Selector + RAG Toggle + Clear */}
+        {/* Toolbar: Provider + Mode Selector + RAG Toggle + Clear */}
         <div className="flex items-center gap-2">
+          <div className="relative">
+            <select
+              aria-label="Select AI Provider"
+              value={provider}
+              onChange={(e) => setProvider(e.target.value)}
+              className="h-9 px-2.5 rounded-xl bg-[#fffdf7] border-2 border-[#1d1b2e] shadow-[0_2px_0_#1d1b2e] text-xs font-bold text-[#1d1b2e] focus:outline-none transition-all cursor-pointer"
+            >
+              <option value="auto">Auto (Dual AI)</option>
+              {aiStatusInfo.providers.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
           {/* Mode Selector */}
           <div className="relative">
             <select

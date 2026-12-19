@@ -617,6 +617,7 @@ def _synthesize_from_transcript(
             "code": "API_KEY_MISSING",
         }
 
+    from app.services.ai.errors import AIProviderError
     try:
         analysis = ai_gateway.analyze_youtube_transcript(
             transcript=raw_transcript,
@@ -625,6 +626,13 @@ def _synthesize_from_transcript(
             provider=provider,
             target_language=target_language,
         )
+    except AIProviderError as err:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": err.message,
+            "code": err.code,
+        }
     except httpx.TimeoutException:
         return {
             "success": False,
@@ -705,6 +713,13 @@ def _analyze_via_gemini_video_url(
             "revision_anchors": analysis.get("revision_anchors", []),
             "word_count": len(summary_txt.split()),
             "duration_sec": 0,
+        }
+    except AIProviderError as err:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": err.message,
+            "code": err.code,
         }
     except httpx.TimeoutException:
         return {
@@ -869,13 +884,21 @@ def process_web_url(
         raw_text = fetched["full_text"]
         word_count = fetched["word_count"]
 
-    analysis = ai_gateway.analyze_web_url_content(
-        text=raw_text,
-        page_title=page_title,
-        source_url=clean_url,
-        provider=provider,
-        target_language=lang,
-    )
+    from app.services.ai.errors import AIProviderError
+    try:
+        analysis = ai_gateway.analyze_web_url_content(
+            text=raw_text,
+            page_title=page_title,
+            source_url=clean_url,
+            provider=provider,
+            target_language=lang,
+        )
+    except AIProviderError as err:
+        return {
+            "success": False,
+            "error": err.message,
+            "code": err.code,
+        }
 
     return {
         "success": True,

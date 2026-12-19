@@ -490,6 +490,29 @@ def delete_document(
     return {"success": True, "message": "Document and storage object deleted successfully", "id": doc_id}
 
 
+def _raise_ai_http_error(err: Exception, fallback_prefix: str = "AI error") -> None:
+    from app.services.ai.errors import AIErrorCode, AIProviderError
+    if isinstance(err, AIProviderError):
+        status_map = {
+            AIErrorCode.RATE_LIMITED: 429,
+            AIErrorCode.QUOTA_EXHAUSTED: 429,
+            AIErrorCode.API_TIMEOUT: 504,
+            AIErrorCode.API_KEY_MISSING: 503,
+            AIErrorCode.INVALID_API_KEY: 400,
+        }
+        raise HTTPException(
+            status_code=status_map.get(err.code, 502),
+            detail={
+                "error": err.code,
+                "message": err.message,
+                "provider": err.provider,
+                "model": err.model,
+                "retryable": err.retryable,
+            },
+        )
+    raise HTTPException(status_code=500, detail=f"{fallback_prefix}: {str(err)}")
+
+
 @router.post("/summarize")
 def summarize_document(
     req: SummarizeRequest,
@@ -544,10 +567,11 @@ def summarize_document(
             "document": title,
             "summary": summary_md,
             "length": req.length or "balanced",
-            "provider": req.provider or "auto"
+            "provider": req.provider or "auto",
+            "ai_meta": ai_gateway.get_last_ai_meta(),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Summary generation error: {str(e)}")
+        _raise_ai_http_error(e, "Summary generation error")
 
 
 @router.post("/questions")
@@ -581,13 +605,16 @@ def generate_questions(
     )
 
     try:
-        return ai_gateway.generate_questions(
+        q_res = ai_gateway.generate_questions(
             text=text,
             doc_name=title,
             provider=req.provider or "auto"
         )
+        if isinstance(q_res, dict):
+            q_res["ai_meta"] = ai_gateway.get_last_ai_meta()
+        return q_res
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Question generation error: {str(e)}")
+        _raise_ai_http_error(e, "Question generation error")
 
 
 @router.post("/analyze")
@@ -625,24 +652,24 @@ def analyze_content(
     try:
         if req.action == "explain_simply":
             res = ai_gateway.explain_simply(text=text, topic=req.topic, provider=req.provider or "auto")
-            return {"action": req.action, "result": res}
+            return {"action": req.action, "result": res, "ai_meta": ai_gateway.get_last_ai_meta()}
         elif req.action == "study_notes":
             res = ai_gateway.make_study_notes(text=text, doc_name=title, provider=req.provider or "auto")
-            return {"action": req.action, "result": res}
+            return {"action": req.action, "result": res, "ai_meta": ai_gateway.get_last_ai_meta()}
         elif req.action == "topics":
             res = ai_gateway.find_important_topics(text=text, doc_name=title, provider=req.provider or "auto")
-            return {"action": req.action, "topics": res}
+            return {"action": req.action, "topics": res, "ai_meta": ai_gateway.get_last_ai_meta()}
         elif req.action == "deep":
             res = ai_gateway.generate_structured(prompt=f"Perform deep analytical breakdown of '{title}':\n\n{text[:9000]}", mode="deep", provider=req.provider or "auto")
-            return {"action": req.action, "result": res}
+            return {"action": req.action, "result": res, "ai_meta": ai_gateway.get_last_ai_meta()}
         elif req.action == "exam_prep":
             res = ai_gateway.generate_structured(prompt=f"Create high-yield exam preparation strategy for '{title}':\n\n{text[:9000]}", mode="exam", provider=req.provider or "auto")
-            return {"action": req.action, "result": res}
+            return {"action": req.action, "result": res, "ai_meta": ai_gateway.get_last_ai_meta()}
         else:
             res = ai_gateway.explain_simply(text=text, topic=req.topic, provider=req.provider or "auto")
-            return {"action": req.action, "result": res}
+            return {"action": req.action, "result": res, "ai_meta": ai_gateway.get_last_ai_meta()}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis error: {str(e)}")
+        _raise_ai_http_error(e, "Analysis error")
 
 
 @router.post("/compare")
@@ -677,9 +704,9 @@ def compare_materials(
 
     try:
         comparison_md = ai_gateway.compare_documents(docs=docs_payload, provider=req.provider or "auto")
-        return {"success": True, "comparison": comparison_md}
+        return {"success": True, "comparison": comparison_md, "ai_meta": ai_gateway.get_last_ai_meta()}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Comparison error: {str(e)}")
+        _raise_ai_http_error(e, "Comparison error")
 
 
 @router.post("/youtube")
@@ -707,6 +734,8 @@ def analyze_youtube(
         err_code = result.get("code", "TRANSCRIPT_UNAVAILABLE")
         status_map = {
             "API_TIMEOUT": 504,
+            "RATE_LIMITED": 429,
+            "QUOTA_EXHAUSTED": 429,
             "API_KEY_MISSING": 503,
             "VIDEO_NOT_FOUND": 404,
             "VIDEO_PRIVATE": 400,
@@ -804,6 +833,7 @@ def analyze_youtube(
             logger.warning(f"[docs] URL Supabase sync notice: {e}")
 
     result["doc_id"] = doc_id
+    result["ai_meta"] = ai_gateway.get_last_ai_meta()
     result["document"] = {
         "id": doc_id,
         "filename": title,
@@ -880,12 +910,14 @@ def chat_with_documents(
             provider=req.provider or "auto",
             temperature=0.3,
             max_tokens=900,
+            task_type="fast_qa",
         )
         return {
             "reply": reply,
             "citations": citations,
             "source_document": doc_title,
-            "provider": req.provider or "auto"
+            "provider": req.provider or "auto",
+            "ai_meta": ai_gateway.get_last_ai_meta(),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Document chat error: {str(e)}")
+        _raise_ai_http_error(e, "Document chat error")

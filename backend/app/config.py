@@ -20,9 +20,11 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     xai_api_key: str = ""
     groq_api_key: str = ""
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+    ai_primary_provider: str = "gemini"
+    ai_fallback_provider: str = "groq"
     vite_groq_api_key: str = ""
     google_cloud_vision_key: str = ""
 

@@ -115,31 +115,51 @@ def _extract_with_groq_vision(file_bytes: bytes, filename: str) -> str:
     raise RuntimeError(f"Groq Vision failed: {last_err}")
 
 
-def _structure_with_llm(raw_text: str, doc_title: str) -> str:
-    """Use Groq LLM to structure raw OCR text into a study guide."""
-    api_key = _get_groq_key()
-    if not api_key or not HTTPX_AVAILABLE:
-        # Simple fallback formatting
-        return f"# {doc_title} — Extracted Text\n\n{raw_text}"
+def _extract_with_gemini_vision(file_bytes: bytes, filename: str) -> str:
+    """Extract text using Google Gemini multimodal vision when GEMINI_API_KEY is configured."""
+    from app.services import ai_gateway
+    from app.services.ai.providers import gemini as gemini_provider
 
+    gemini_key = ai_gateway.get_gemini_key()
+    if not gemini_key:
+        raise RuntimeError("Gemini API key not configured")
+
+    b64 = base64.b64encode(file_bytes).decode("utf-8")
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "jpg"
+    mime = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}.get(ext, "image/jpeg")
+
+    res = gemini_provider.call_chat(
+        api_key=gemini_key,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Extract all text from this image exactly as written. Include handwriting, formulas, and labeled diagrams. Return only the extracted text."},
+                    {"type": "inline_data", "inline_data": {"mime_type": mime, "data": b64}},
+                ],
+            }
+        ],
+        tier="capable",
+        temperature=0.1,
+        max_tokens=2000,
+    )
+    return res["content"].strip()
+
+
+def _structure_with_llm(raw_text: str, doc_title: str) -> str:
+    """Use centralized Dual-AI Router (Groq/Gemini) to structure raw OCR text into a study guide."""
     try:
-        payload = {
-            "model": "llama-3.1-8b-instant",
-            "messages": [
-                {"role": "system", "content": STUDY_GUIDE_SYSTEM},
-                {"role": "user", "content": f"Document: {doc_title}\n\nExtracted text:\n{raw_text[:3000]}"}
-            ],
-            "temperature": 0.4,
-            "max_tokens": 1200,
-        }
-        with httpx.Client(timeout=25) as client:
-            r = client.post(
-                f"{GROQ_BASE}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=payload,
-            )
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+        from app.services import ai_gateway
+        if not ai_gateway.is_available():
+            return f"# {doc_title} — Extracted Text\n\n{raw_text}"
+        return ai_gateway.chat_completion(
+            messages=[{"role": "user", "content": f"Document: {doc_title}\n\nExtracted text:\n{raw_text[:4000]}"}],
+            system_prompt=STUDY_GUIDE_SYSTEM,
+            temperature=0.4,
+            max_tokens=1400,
+            task_type="short_summary",
+            raise_on_offline=True,
+        ).strip()
     except Exception as e:
         print(f"[ocr_engine] LLM structuring failed: {e}")
         return f"# {doc_title}\n\n{raw_text}"
@@ -180,7 +200,16 @@ def extract(file_bytes: bytes, filename: str = "document", lang: str = "eng") ->
         except Exception as e:
             error_detail = f"Tesseract: {e}"
 
-    # ── Step 3: Fallback — Groq Vision ────────────────────────────────────
+    # ── Step 3: Fallback — Gemini Vision or Groq Vision ────────────────────
+    from app.services import ai_gateway
+    gemini_key = ai_gateway.get_gemini_key()
+    if not raw_text and gemini_key and ext != "pdf":
+        try:
+            raw_text = _extract_with_gemini_vision(file_bytes, filename)
+            method_used = "gemini-vision"
+        except Exception as e:
+            error_detail += f" | Gemini Vision: {e}"
+
     groq_key = _get_groq_key()
     if not raw_text and groq_key and ext != "pdf":
         try:
@@ -212,5 +241,5 @@ def extract(file_bytes: bytes, filename: str = "document", lang: str = "eng") ->
         "word_count": len(structured.split()),
         "language": lang,
         "method": method_used,
-        "ai_enhanced": bool(groq_key and raw_text),
+        "ai_enhanced": bool((groq_key or gemini_key) and raw_text),
     }
