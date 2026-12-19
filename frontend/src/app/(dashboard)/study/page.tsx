@@ -341,6 +341,9 @@ export default function StudyWorkspacePage() {
       const msg = extractErrorMessage(err);
       if (
         msg.includes("YOUTUBE_IP_BLOCKED") ||
+        msg.includes("TRANSCRIPT_UNAVAILABLE") ||
+        msg.includes("API_TIMEOUT") ||
+        msg.includes("API_KEY_MISSING") ||
         msg.includes("YOUTUBE_TIMEOUT") ||
         msg.includes("NO_TRANSCRIPT_FOUND") ||
         msg.includes("TRANSCRIPTS_DISABLED") ||
@@ -349,7 +352,7 @@ export default function StudyWorkspacePage() {
       ) {
         setShowManualTranscript(true);
       }
-      if (msg.includes("UPGRADE_REQUIRED") || msg.includes("USAGE_LIMIT_REACHED") || msg.includes("403")) {
+      if (msg.includes("UPGRADE_REQUIRED") || msg.includes("USAGE_LIMIT_REACHED")) {
         setUpgradeReason({
           feature: "YouTube Lecture Analysis",
           message: "You have used your 3 free YouTube video analyses this month. Upgrade to Pro for 50 monthly video analyses.",
@@ -776,8 +779,12 @@ export default function StudyWorkspacePage() {
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="success" size="sm">
-                    {ytResult.translated_to ? `OUTPUT: ${String(ytResult.translated_to).toUpperCase()}` : "EXTRACTED & VERIFIED"}
+                  <Badge variant={ytResult.transcript_extracted ? "success" : "brand"} size="sm">
+                    {ytResult.source_type === "web"
+                      ? `WEB TRANSLATED (${String(ytResult.translated_to || "EN").toUpperCase()})`
+                      : ytResult.transcript_extracted
+                        ? `TRANSCRIPT VERIFIED (${String(ytResult.translated_to || "EN").toUpperCase()})`
+                        : "GEMINI VIDEO URL (NO RAW TRANSCRIPT)"}
                   </Badge>
                   {ytResult.doc_id && (
                     <Button

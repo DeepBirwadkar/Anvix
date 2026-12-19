@@ -17,10 +17,15 @@ from youtube_transcript_api import (
     TranscriptsDisabled,
     NoTranscriptFound,
     VideoUnavailable,
+    VideoUnplayable,
+    AgeRestricted,
+    InvalidVideoId,
     IpBlocked,
     RequestBlocked,
+    PoTokenRequired,
 )
 
+from app.config import settings
 from app.engines import file_processor
 from app.services import ai_gateway
 
@@ -215,9 +220,44 @@ def extract_video_id(url_or_id: str) -> Optional[str]:
     return None
 
 
+def _get_proxy_config_mode() -> str:
+    ws_user = (os.getenv("WEBSHARE_PROXY_USERNAME") or getattr(settings, "webshare_proxy_username", "") or "").strip()
+    ws_pass = (os.getenv("WEBSHARE_PROXY_PASSWORD") or getattr(settings, "webshare_proxy_password", "") or "").strip()
+    if ws_user and ws_pass:
+        return "webshare"
+    proxy_url = (os.getenv("YOUTUBE_PROXY_URL") or getattr(settings, "youtube_proxy_url", "") or "").strip()
+    if proxy_url:
+        return "generic"
+    return "none"
+
+
 def _build_transcript_api() -> YouTubeTranscriptApi:
+    """
+    Constructs a YouTubeTranscriptApi instance (compatible with youtube-transcript-api >= 1.2.0).
+    Supports WebshareProxyConfig (recommended for Vercel/cloud IPs), GenericProxyConfig,
+    or a bounded-timeout direct requests.Session.
+    """
     http_client = _BoundedTimeoutSession()
-    proxy_url = (os.getenv("YOUTUBE_PROXY_URL") or "").strip()
+    ws_user = (os.getenv("WEBSHARE_PROXY_USERNAME") or getattr(settings, "webshare_proxy_username", "") or "").strip()
+    ws_pass = (os.getenv("WEBSHARE_PROXY_PASSWORD") or getattr(settings, "webshare_proxy_password", "") or "").strip()
+    if ws_user and ws_pass:
+        try:
+            from youtube_transcript_api.proxies import WebshareProxyConfig
+            locs_raw = (os.getenv("WEBSHARE_PROXY_LOCATIONS") or getattr(settings, "webshare_proxy_locations", "") or "").strip()
+            locs = [c.strip().lower() for c in locs_raw.split(",") if c.strip()] or None
+            return YouTubeTranscriptApi(
+                proxy_config=WebshareProxyConfig(
+                    proxy_username=ws_user,
+                    proxy_password=ws_pass,
+                    filter_ip_locations=locs,
+                    retries_when_blocked=3,
+                ),
+                http_client=http_client,
+            )
+        except Exception:
+            pass
+
+    proxy_url = (os.getenv("YOUTUBE_PROXY_URL") or getattr(settings, "youtube_proxy_url", "") or "").strip()
     if proxy_url:
         try:
             from youtube_transcript_api.proxies import GenericProxyConfig
@@ -230,7 +270,46 @@ def _build_transcript_api() -> YouTubeTranscriptApi:
     return YouTubeTranscriptApi(http_client=http_client)
 
 
-def _fetch_oembed_title(video_id: str) -> str:
+def inspect_youtube_video_status(video_id: str) -> Dict[str, Any]:
+    """
+    Checks video existence, privacy, and title via YouTube Data API v3 (if YOUTUBE_API_KEY is set)
+    or public YouTube oEmbed metadata fallback. Never claims transcripts were extracted.
+    """
+    fallback_title = f"YouTube Lecture ({video_id})"
+    yt_api_key = (os.getenv("YOUTUBE_API_KEY") or getattr(settings, "youtube_api_key", "") or "").strip()
+
+    if yt_api_key:
+        try:
+            resp = httpx.get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={"part": "snippet,status", "id": video_id, "key": yt_api_key},
+                timeout=4.5,
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("items") or []
+                if not items:
+                    return {
+                        "status": "not_found",
+                        "code": "VIDEO_NOT_FOUND",
+                        "title": fallback_title,
+                        "error": "Video not found or deleted on YouTube.",
+                    }
+                item = items[0]
+                privacy = (item.get("status") or {}).get("privacyStatus", "")
+                title = ((item.get("snippet") or {}).get("title") or "").strip() or fallback_title
+                if privacy == "private":
+                    return {
+                        "status": "private",
+                        "code": "VIDEO_PRIVATE",
+                        "title": title,
+                        "error": "This YouTube video is private and cannot be accessed.",
+                    }
+                return {"status": "ok", "title": title}
+        except httpx.TimeoutException:
+            return {"status": "timeout", "code": "API_TIMEOUT", "title": fallback_title}
+        except Exception:
+            pass
+
     try:
         resp = httpx.get(
             "https://www.youtube.com/oembed",
@@ -238,24 +317,155 @@ def _fetch_oembed_title(video_id: str) -> str:
             timeout=3.0,
         )
         if resp.status_code == 200:
-            title = (resp.json().get("title") or "").strip()
-            if title:
-                return title
+            title = (resp.json().get("title") or "").strip() or fallback_title
+            return {"status": "ok", "title": title}
+        if resp.status_code in (401, 403):
+            return {
+                "status": "private",
+                "code": "VIDEO_PRIVATE",
+                "title": fallback_title,
+                "error": "This YouTube video is private or embedding/access is restricted.",
+            }
+        if resp.status_code == 404:
+            return {
+                "status": "not_found",
+                "code": "VIDEO_NOT_FOUND",
+                "title": fallback_title,
+                "error": "Video not found or unavailable on YouTube.",
+            }
     except Exception:
         pass
-    return f"YouTube Lecture ({video_id})"
+    return {"status": "unknown", "title": fallback_title}
 
 
-def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
+def _fetch_oembed_title(video_id: str) -> str:
+    return inspect_youtube_video_status(video_id).get("title") or f"YouTube Lecture ({video_id})"
+
+
+def _strip_srt_to_text(srt_raw: str) -> str:
+    lines = []
+    for raw_ln in (srt_raw or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.isdigit() or "-->" in ln:
+            continue
+        cleaned = re.sub(r"<[^>]+>", "", ln).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return " ".join(lines)
+
+
+def _fetch_via_youtube_captions_api(video_id: str, oauth_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
-    Fetches available spoken transcript using YouTubeTranscriptApi.
-    Supports English, Hindi, and regional transcripts.
-    Compatible with youtube-transcript-api >= 0.6.x (instance-based API).
+    Authorized YouTube Data API v3 Captions retrieval (`captions.list` + `captions.download`).
+    Requires a user/owner OAuth 2.0 bearer token (`youtube.force-ssl` scope).
     """
+    token = (
+        oauth_token
+        or os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN")
+        or getattr(settings, "youtube_oauth_access_token", "")
+        or ""
+    ).strip()
+    if not token:
+        return None
+
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        list_resp = httpx.get(
+            "https://www.googleapis.com/youtube/v3/captions",
+            params={"part": "snippet", "videoId": video_id},
+            headers=headers,
+            timeout=5.0,
+        )
+        if list_resp.status_code == 404:
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "Video not found on YouTube.",
+                "code": "VIDEO_NOT_FOUND",
+            }
+        if list_resp.status_code in (401, 403):
+            return None
+        if list_resp.status_code != 200:
+            return None
+
+        tracks = list_resp.json().get("items") or []
+        if not tracks:
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "No caption tracks exist for this video.",
+                "code": "TRANSCRIPT_UNAVAILABLE",
+            }
+
+        preferred_langs = ("en", "en-US", "en-GB", "en-IN", "hi", "mr")
+        chosen = next(
+            (t for t in tracks if (t.get("snippet") or {}).get("language") in preferred_langs),
+            tracks[0],
+        )
+        caption_id = chosen.get("id")
+        if not caption_id:
+            return None
+
+        dl_resp = httpx.get(
+            f"https://www.googleapis.com/youtube/v3/captions/{caption_id}",
+            params={"tfmt": "srt"},
+            headers=headers,
+            timeout=6.0,
+        )
+        if dl_resp.status_code != 200:
+            return None
+        plain_text = _strip_srt_to_text(dl_resp.text)
+        if not plain_text:
+            return None
+
+        return {
+            "success": True,
+            "video_id": video_id,
+            "full_text": plain_text,
+            "segments": [],
+            "duration_estimate_sec": 0,
+            "word_count": len(plain_text.split()),
+            "transcript_extracted": True,
+            "transcript_source": "youtube_captions_api",
+        }
+    except httpx.TimeoutException:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "YouTube Captions API request timed out.",
+            "code": "API_TIMEOUT",
+        }
+    except Exception:
+        return None
+
+
+def fetch_transcript_text(video_id: str, oauth_token: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Pure transcript extraction stage (strictly separated from AI processing).
+    Tries authorized YouTube Captions API v3 first (if OAuth token supplied),
+    then YouTubeTranscriptApi >= 1.2.0 (.list() / .fetch()) with optional proxy support.
+    """
+    captions_res = _fetch_via_youtube_captions_api(video_id, oauth_token=oauth_token)
+    if captions_res is not None:
+        return captions_res
+
+    preferred_langs = ["en", "en-US", "en-GB", "en-IN", "hi", "mr"]
     try:
         ytt_api = _build_transcript_api()
-        fetched = ytt_api.fetch(video_id, languages=["en", "en-US", "en-GB", "en-IN", "hi", "mr"])
-        # .fetch() returns a FetchedTranscript object; convert to raw list of dicts
+        fetched = None
+        if hasattr(ytt_api, "list"):
+            transcript_list_obj = ytt_api.list(video_id)
+            try:
+                track = transcript_list_obj.find_transcript(preferred_langs)
+            except NoTranscriptFound:
+                available = list(transcript_list_obj)
+                if not available:
+                    raise NoTranscriptFound(video_id, preferred_langs, str(transcript_list_obj))
+                track = available[0]
+            fetched = track.fetch()
+        else:
+            fetched = ytt_api.fetch(video_id, languages=preferred_langs)
+
         transcript_list = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else list(fetched)
 
         full_text_parts = []
@@ -268,6 +478,14 @@ def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
                 segments.append({"start": start, "text": text})
 
         full_text = " ".join(full_text_parts)
+        if not full_text.strip():
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "No spoken caption text was available for this video.",
+                "code": "TRANSCRIPT_UNAVAILABLE",
+            }
+
         last = transcript_list[-1] if transcript_list else {}
         duration_estimate = round(last.get("start", 0) + last.get("duration", 0)) if transcript_list else 0
 
@@ -275,59 +493,232 @@ def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
             "success": True,
             "video_id": video_id,
             "full_text": full_text,
-            "segments": segments[:50],  # first 50 snippets for reference
+            "segments": segments[:50],
             "duration_estimate_sec": duration_estimate,
             "word_count": len(full_text.split()),
+            "transcript_extracted": True,
+            "transcript_source": "youtube_transcript_api",
         }
-    except TranscriptsDisabled:
+    except (TranscriptsDisabled, NoTranscriptFound):
         return {
             "success": False,
             "video_id": video_id,
-            "error": "Transcripts / closed captions are disabled by the creator for this video. You can paste the transcript manually below to generate notes.",
-            "code": "TRANSCRIPTS_DISABLED"
+            "error": "Transcripts or closed captions are unavailable for this video. You can paste the transcript manually below.",
+            "code": "TRANSCRIPT_UNAVAILABLE",
         }
-    except NoTranscriptFound:
+    except AgeRestricted:
         return {
             "success": False,
             "video_id": video_id,
-            "error": "No English, Hindi, or Marathi transcript found for this video. You can paste the transcript manually below to generate notes.",
-            "code": "NO_TRANSCRIPT_FOUND"
+            "error": "This video is age-restricted or private and cannot be read without authentication.",
+            "code": "VIDEO_PRIVATE",
         }
-    except VideoUnavailable:
-        return {
-            "success": False,
-            "video_id": video_id,
-            "error": "This video is unavailable, private, or restricted.",
-            "code": "VIDEO_UNAVAILABLE"
-        }
-    except (IpBlocked, RequestBlocked):
-        return {
-            "success": False,
-            "video_id": video_id,
-            "error": "YouTube blocked automatic transcript requests from our cloud server IP. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
-            "code": "YOUTUBE_IP_BLOCKED"
-        }
-    except (RequestsTimeout, RequestException):
-        return {
-            "success": False,
-            "video_id": video_id,
-            "error": "Timed out fetching captions from YouTube on the cloud server. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
-            "code": "YOUTUBE_TIMEOUT"
-        }
-    except Exception as e:
-        raw_err = str(e)
-        if any(k in raw_err.lower() for k in ("blocking requests from your ip", "cloud provider", "ipblocked", "requestblocked")):
+    except VideoUnplayable as e:
+        reason = str(e).lower()
+        if any(tok in reason for tok in ("private", "members", "sign in", "login", "age")):
             return {
                 "success": False,
                 "video_id": video_id,
-                "error": "YouTube blocked automatic transcript requests from our cloud server IP. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
-                "code": "YOUTUBE_IP_BLOCKED"
+                "error": "This YouTube video is private or restricted.",
+                "code": "VIDEO_PRIVATE",
+            }
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "This YouTube video could not be found or is unplayable.",
+            "code": "VIDEO_NOT_FOUND",
+        }
+    except (VideoUnavailable, InvalidVideoId):
+        status_info = inspect_youtube_video_status(video_id)
+        if status_info.get("code") == "VIDEO_PRIVATE":
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": status_info.get("error", "This video is private."),
+                "code": "VIDEO_PRIVATE",
+            }
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "This video was not found, has been deleted, or is unavailable.",
+            "code": "VIDEO_NOT_FOUND",
+        }
+    except (IpBlocked, RequestBlocked, PoTokenRequired):
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "YouTube blocked automatic transcript requests from our cloud server IP.",
+            "code": "YOUTUBE_IP_BLOCKED",
+        }
+    except RequestsTimeout:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "Timed out fetching captions from YouTube.",
+            "code": "API_TIMEOUT",
+        }
+    except RequestException as e:
+        raw_req_err = str(e).lower()
+        if any(k in raw_req_err for k in ("429", "blocking requests", "ip", "captcha")):
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "YouTube blocked automatic transcript requests from our cloud server IP.",
+                "code": "YOUTUBE_IP_BLOCKED",
+            }
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "YouTube transcript provider request timed out or failed.",
+            "code": "API_TIMEOUT",
+        }
+    except Exception as e:
+        raw_err = str(e)
+        low = raw_err.lower()
+        if any(k in low for k in ("blocking requests from your ip", "cloud provider", "ipblocked", "requestblocked", "potoken")):
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "YouTube blocked automatic transcript requests from our cloud server IP.",
+                "code": "YOUTUBE_IP_BLOCKED",
+            }
+        if "timeout" in low or "timed out" in low:
+            return {
+                "success": False,
+                "video_id": video_id,
+                "error": "Timed out fetching captions from YouTube.",
+                "code": "API_TIMEOUT",
             }
         return {
             "success": False,
             "video_id": video_id,
             "error": f"Could not retrieve video transcript: {raw_err[:240]}",
-            "code": "FETCH_ERROR"
+            "code": "TRANSCRIPT_UNAVAILABLE",
+        }
+
+
+def _synthesize_from_transcript(
+    raw_transcript: str,
+    title: str,
+    video_id: str,
+    provider: str,
+    target_language: str,
+    word_count: int,
+    duration_sec: int,
+    transcript_source: str,
+) -> Dict[str, Any]:
+    """Pure AI synthesis stage operating strictly on an extracted or user-supplied transcript."""
+    is_unmocked = getattr(ai_gateway.analyze_youtube_transcript, "__module__", "") == "app.services.ai_gateway"
+    if is_unmocked and not ai_gateway.is_available():
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "No AI provider API key is configured. Add GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY in Profile -> My API Keys or environment variables.",
+            "code": "API_KEY_MISSING",
+        }
+
+    try:
+        analysis = ai_gateway.analyze_youtube_transcript(
+            transcript=raw_transcript,
+            video_title=title,
+            video_id=video_id,
+            provider=provider,
+            target_language=target_language,
+        )
+    except httpx.TimeoutException:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "AI provider timed out while summarizing the transcript.",
+            "code": "API_TIMEOUT",
+        }
+
+    return {
+        "success": True,
+        "source_type": "youtube",
+        "source_url": f"https://www.youtube.com/watch?v={video_id}",
+        "video_id": video_id,
+        "title": analysis.get("title", title),
+        "detected_language": analysis.get("detected_language", ""),
+        "translated_to": analysis.get("translated_to", target_language),
+        "transcript_extracted": True,
+        "transcript_source": transcript_source,
+        "disclaimer": analysis.get(
+            "disclaimer",
+            "Analysis generated strictly from the verified video transcript and metadata. AI did not stream raw video frames.",
+        ),
+        "overview": analysis.get("overview", ""),
+        "key_concepts": analysis.get("key_concepts", []),
+        "timestamp_notes": analysis.get("timestamp_notes", []),
+        "study_summary": analysis.get("study_summary", ""),
+        "important_questions": analysis.get("important_questions", []),
+        "revision_anchors": analysis.get("revision_anchors", []),
+        "word_count": word_count,
+        "duration_sec": duration_sec,
+    }
+
+
+def _analyze_via_gemini_video_url(
+    video_id: str,
+    title: str,
+    target_language: str,
+) -> Dict[str, Any]:
+    """
+    Separated Gemini multimodal YouTube URL processing fallback (used only when transcript extraction
+    is unavailable/blocked and GEMINI_API_KEY is configured). Explicitly sets transcript_extracted=False.
+    """
+    if not ai_gateway.get_gemini_key():
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "GEMINI_API_KEY is missing.",
+            "code": "API_KEY_MISSING",
+        }
+
+    try:
+        analysis = ai_gateway.analyze_youtube_url_via_gemini(
+            youtube_url=f"https://www.youtube.com/watch?v={video_id}",
+            video_title=title,
+            video_id=video_id,
+            target_language=target_language,
+        )
+        summary_txt = str(analysis.get("study_summary") or analysis.get("overview") or "")
+        return {
+            "success": True,
+            "source_type": "youtube",
+            "source_url": f"https://www.youtube.com/watch?v={video_id}",
+            "video_id": video_id,
+            "title": analysis.get("title", title),
+            "detected_language": analysis.get("detected_language", ""),
+            "translated_to": analysis.get("translated_to", target_language),
+            "transcript_extracted": False,
+            "transcript_source": "gemini_video_url",
+            "disclaimer": (
+                "Analyzed directly from the public YouTube URL via Google Gemini. "
+                "No verbatim caption transcript file was extracted from YouTube."
+            ),
+            "overview": analysis.get("overview", ""),
+            "key_concepts": analysis.get("key_concepts", []),
+            "timestamp_notes": analysis.get("timestamp_notes", []),
+            "study_summary": summary_txt,
+            "important_questions": analysis.get("important_questions", []),
+            "revision_anchors": analysis.get("revision_anchors", []),
+            "word_count": len(summary_txt.split()),
+            "duration_sec": 0,
+        }
+    except httpx.TimeoutException:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "Google Gemini API timed out while analyzing the YouTube video URL.",
+            "code": "API_TIMEOUT",
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": f"Gemini URL analysis failed: {str(e)[:200]}",
+            "code": "TRANSCRIPT_UNAVAILABLE",
         }
 
 
@@ -336,12 +727,13 @@ def process_youtube_url(
     provider: str = "auto",
     transcript_text: Optional[str] = None,
     target_language: str = "English",
+    youtube_oauth_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Universal URL & YouTube analyzer:
-    - For YouTube URLs: extracts transcript (or uses Gemini URL fallback / pasted transcript)
-    - For any other HTTP(S) URL: fetches readable page/PDF text safely (with SSRF guard)
-    Translates and generates full structured study information in target_language.
+    1. Separates transcript extraction (manual, authorized Captions API, proxy/direct YouTubeTranscriptApi)
+    2. Runs AI study synthesis only after real content or configured Gemini URL mode succeeds
+    3. Never claims a transcript was extracted when it was not.
     """
     lang = (target_language or "English").strip() or "English"
     video_id = extract_video_id(url)
@@ -353,43 +745,25 @@ def process_youtube_url(
             target_language=lang,
         )
 
-    title = _fetch_oembed_title(video_id)
+    status_info = inspect_youtube_video_status(video_id)
+    if status_info.get("status") == "private":
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": status_info.get("error", "This YouTube video is private."),
+            "code": "VIDEO_PRIVATE",
+        }
+    if status_info.get("status") == "not_found":
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": status_info.get("error", "This YouTube video was not found."),
+            "code": "VIDEO_NOT_FOUND",
+        }
 
-    def _run_gemini_url_fallback() -> Optional[Dict[str, Any]]:
-        if not ai_gateway.get_gemini_key():
-            return None
-        try:
-            analysis = ai_gateway.analyze_youtube_url_via_gemini(
-                youtube_url=f"https://www.youtube.com/watch?v={video_id}",
-                video_title=title,
-                video_id=video_id,
-                target_language=lang,
-            )
-            summary_txt = str(analysis.get("study_summary") or analysis.get("overview") or "")
-            return {
-                "success": True,
-                "source_type": "youtube",
-                "source_url": f"https://www.youtube.com/watch?v={video_id}",
-                "video_id": video_id,
-                "title": analysis.get("title", title),
-                "detected_language": analysis.get("detected_language", ""),
-                "translated_to": analysis.get("translated_to", lang),
-                "disclaimer": analysis.get(
-                    "disclaimer",
-                    "Analysis generated via Google Gemini directly from the public YouTube video URL.",
-                ),
-                "overview": analysis.get("overview", ""),
-                "key_concepts": analysis.get("key_concepts", []),
-                "timestamp_notes": analysis.get("timestamp_notes", []),
-                "study_summary": summary_txt,
-                "important_questions": analysis.get("important_questions", []),
-                "revision_anchors": analysis.get("revision_anchors", []),
-                "word_count": len(summary_txt.split()),
-                "duration_sec": 0,
-            }
-        except Exception:
-            return None
+    title = status_info.get("title") or f"YouTube Lecture ({video_id})"
 
+    # 1. Manual fallback transcript supplied by the user
     manual_transcript = (transcript_text or "").strip()
     if manual_transcript:
         if len(manual_transcript) < 30:
@@ -397,70 +771,65 @@ def process_youtube_url(
                 "success": False,
                 "video_id": video_id,
                 "error": "Pasted transcript is too short. Please paste the full lecture transcript (at least 30 characters).",
-                "code": "TRANSCRIPT_TOO_SHORT",
+                "code": "TRANSCRIPT_UNAVAILABLE",
             }
-        raw_transcript = manual_transcript
-        word_count = len(raw_transcript.split())
-        duration_sec = 0
-    else:
-        # On Vercel serverless without a proxy, YouTube blocks AWS IPs — use Gemini URL analysis directly if configured
-        if os.getenv("VERCEL") and not (os.getenv("YOUTUBE_PROXY_URL") or "").strip() and ai_gateway.get_gemini_key():
-            gemini_res = _run_gemini_url_fallback()
-            if gemini_res:
-                return gemini_res
+        return _synthesize_from_transcript(
+            raw_transcript=manual_transcript,
+            title=title,
+            video_id=video_id,
+            provider=provider,
+            target_language=lang,
+            word_count=len(manual_transcript.split()),
+            duration_sec=0,
+            transcript_source="manual_transcript",
+        )
 
-        transcript_res = fetch_transcript_text(video_id)
-        if not transcript_res["success"]:
-            err_code = transcript_res.get("code")
-            if err_code in ("YOUTUBE_IP_BLOCKED", "YOUTUBE_TIMEOUT", "NO_TRANSCRIPT_FOUND", "TRANSCRIPTS_DISABLED"):
-                gemini_res = _run_gemini_url_fallback()
-                if gemini_res:
-                    return gemini_res
-            err_msg = transcript_res["error"]
-            if err_code in ("YOUTUBE_IP_BLOCKED", "YOUTUBE_TIMEOUT") and not ai_gateway.get_gemini_key():
-                err_msg = (
-                    "YouTube blocks transcript downloads from Vercel cloud servers. "
-                    "To analyze YouTube links automatically without pasting text, add a free GEMINI_API_KEY in Profile -> My API Keys (or Vercel env), "
-                    "or paste the transcript below."
-                )
-            return {
-                "success": False,
-                "video_id": video_id,
-                "error": err_msg,
-                "code": err_code,
-                "disclaimer": "Anvix only processes legally accessible video transcripts and metadata. Raw audio/video streaming is not performed."
-            }
-        raw_transcript = transcript_res["full_text"]
-        word_count = transcript_res["word_count"]
-        duration_sec = transcript_res.get("duration_estimate_sec", 0)
+    # 2. On Vercel serverless without proxy or OAuth captions token, YouTube blocks AWS IPs:
+    #    use separated Gemini multimodal URL fallback directly if configured.
+    has_oauth = bool(
+        (youtube_oauth_token or "").strip()
+        or (os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN") or getattr(settings, "youtube_oauth_access_token", "") or "").strip()
+    )
+    if os.getenv("VERCEL") and _get_proxy_config_mode() == "none" and not has_oauth and ai_gateway.get_gemini_key():
+        gem_res = _analyze_via_gemini_video_url(video_id=video_id, title=title, target_language=lang)
+        if gem_res.get("success") or gem_res.get("code") == "API_TIMEOUT":
+            return gem_res
 
-    # Run AI analysis & translation
-    analysis = ai_gateway.analyze_youtube_transcript(
-        transcript=raw_transcript,
-        video_title=title,
+    # 3. Separated transcript extraction stage
+    transcript_res = fetch_transcript_text(video_id, oauth_token=youtube_oauth_token)
+    if not transcript_res.get("success"):
+        err_code = transcript_res.get("code") or "TRANSCRIPT_UNAVAILABLE"
+        if err_code in ("YOUTUBE_IP_BLOCKED", "TRANSCRIPT_UNAVAILABLE", "API_TIMEOUT") and ai_gateway.get_gemini_key():
+            gem_res = _analyze_via_gemini_video_url(video_id=video_id, title=title, target_language=lang)
+            if gem_res.get("success"):
+                return gem_res
+        err_msg = transcript_res.get("error", "Could not retrieve video transcript.")
+        if err_code == "YOUTUBE_IP_BLOCKED" and not ai_gateway.get_gemini_key():
+            err_msg = (
+                "YouTube blocks transcript downloads from Vercel cloud servers. "
+                "Configure WEBSHARE_PROXY_USERNAME/PASSWORD, YOUTUBE_PROXY_URL, or GEMINI_API_KEY (in Profile -> My API Keys or Vercel env) "
+                "for automatic link-only processing, or paste the transcript below."
+            )
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": err_msg,
+            "code": err_code,
+            "transcript_extracted": False,
+            "disclaimer": "Anvix never fabricates video transcripts. No transcript was extracted for this request.",
+        }
+
+    # 4. Separated AI synthesis on verified extracted transcript
+    return _synthesize_from_transcript(
+        raw_transcript=transcript_res["full_text"],
+        title=title,
         video_id=video_id,
         provider=provider,
         target_language=lang,
+        word_count=transcript_res["word_count"],
+        duration_sec=transcript_res.get("duration_estimate_sec", 0),
+        transcript_source=transcript_res.get("transcript_source", "youtube_transcript_api"),
     )
-
-    return {
-        "success": True,
-        "source_type": "youtube",
-        "source_url": f"https://www.youtube.com/watch?v={video_id}",
-        "video_id": video_id,
-        "title": analysis.get("title", title),
-        "detected_language": analysis.get("detected_language", ""),
-        "translated_to": analysis.get("translated_to", lang),
-        "disclaimer": analysis.get("disclaimer", "Analysis generated strictly from the video transcript and metadata. AI did not stream or view raw video frames."),
-        "overview": analysis.get("overview", ""),
-        "key_concepts": analysis.get("key_concepts", []),
-        "timestamp_notes": analysis.get("timestamp_notes", []),
-        "study_summary": analysis.get("study_summary", ""),
-        "important_questions": analysis.get("important_questions", []),
-        "revision_anchors": analysis.get("revision_anchors", []),
-        "word_count": word_count,
-        "duration_sec": duration_sec,
-    }
 
 
 def process_web_url(

@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     vite_groq_api_key: str = ""
     google_cloud_vision_key: str = ""
 
+    # YouTube Data / Captions API & Proxy Transcript Providers (Backend only)
+    youtube_api_key: str = ""
+    youtube_oauth_access_token: str = ""
+    youtube_proxy_url: str = ""
+    webshare_proxy_username: str = ""
+    webshare_proxy_password: str = ""
+    webshare_proxy_locations: str = ""
+
     # YouPI-PG Gateway Settings (Backend trusted only — UPI Payment Gateway)
     youpi_api_url: str = "http://localhost:6100"
     youpi_merchant_id: str = ""

@@ -147,6 +147,7 @@ class YouTubeRequest(BaseModel):
     provider: Optional[str] = "auto"
     transcript_text: Optional[str] = None
     target_language: Optional[str] = "English"
+    youtube_oauth_token: Optional[str] = None
 
 
 class DocChatRequest(BaseModel):
@@ -699,11 +700,23 @@ def analyze_youtube(
         provider=req.provider or "auto",
         transcript_text=req.transcript_text,
         target_language=req.target_language or "English",
+        youtube_oauth_token=req.youtube_oauth_token,
     )
     if not result.get("success"):
         err_msg = result.get("error", "Could not retrieve URL content.")
-        err_code = result.get("code", "YOUTUBE_ERROR")
-        raise HTTPException(status_code=400, detail=f"{err_msg} [code: {err_code}]")
+        err_code = result.get("code", "TRANSCRIPT_UNAVAILABLE")
+        status_map = {
+            "API_TIMEOUT": 504,
+            "API_KEY_MISSING": 503,
+            "VIDEO_NOT_FOUND": 404,
+            "VIDEO_PRIVATE": 400,
+            "TRANSCRIPT_UNAVAILABLE": 400,
+            "YOUTUBE_IP_BLOCKED": 400,
+        }
+        raise HTTPException(
+            status_code=status_map.get(err_code, 400),
+            detail=f"{err_msg} [code: {err_code}]",
+        )
 
     usage_service.check_and_deduct(
         user_id=effective_user_id,

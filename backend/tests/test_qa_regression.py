@@ -395,6 +395,11 @@ def test_youtube_ip_block_and_manual_transcript_fallback(monkeypatch):
             raise IpBlocked(video_id)
 
     monkeypatch.setattr(yt_engine, "_build_transcript_api", lambda: _BlockedApi())
+    monkeypatch.setattr(
+        yt_engine,
+        "inspect_youtube_video_status",
+        lambda vid: {"status": "ok", "title": "Operating Systems Lecture 1"},
+    )
     h = auth_headers("yt-student-1", "yt1@anvix.ai")
 
     blocked_res = client.post(
@@ -446,7 +451,11 @@ def test_youtube_link_only_auto_fallback_via_gemini_byok(monkeypatch):
             raise IpBlocked(video_id)
 
     monkeypatch.setattr(yt_engine, "_build_transcript_api", lambda: _BlockedApi())
-    monkeypatch.setattr(yt_engine, "_fetch_oembed_title", lambda vid: "CN Computer Networks")
+    monkeypatch.setattr(
+        yt_engine,
+        "inspect_youtube_video_status",
+        lambda vid: {"status": "ok", "title": "CN Computer Networks"},
+    )
 
     captured = {}
 
@@ -485,6 +494,8 @@ def test_youtube_link_only_auto_fallback_via_gemini_byok(monkeypatch):
     data = res.json()
     assert data["success"] is True
     assert data["title"] == "CN Computer Networks"
+    assert data["transcript_extracted"] is False
+    assert data["transcript_source"] == "gemini_video_url"
     assert captured["key"] == "AIzaTestKeyForYouTube1234"
     assert captured["url"] == "https://www.youtube.com/watch?v=PRp5Y543LN0"
 
@@ -547,6 +558,116 @@ def test_universal_web_url_translation_and_ssrf_guard(monkeypatch):
     assert body["translated_to"] == "English"
     assert body["title"] == "Basics of AI (Translated)"
     assert body["doc_id"]
+
+
+def test_youtube_error_taxonomy_proxy_and_captions_api(monkeypatch):
+    from requests import Timeout as RequestsTimeout
+    from youtube_transcript_api import IpBlocked, TranscriptsDisabled, AgeRestricted, VideoUnavailable
+    import app.engines.youtube_engine as yt_engine
+
+    h = auth_headers("yt-audit-user", "ytaudit@anvix.ai")
+    monkeypatch.setattr(yt_engine.ai_gateway, "get_gemini_key", lambda: "")
+
+    # 1. WebshareProxyConfig selection from environment variables
+    monkeypatch.setenv("WEBSHARE_PROXY_USERNAME", "ws_user")
+    monkeypatch.setenv("WEBSHARE_PROXY_PASSWORD", "ws_pass")
+    monkeypatch.setenv("WEBSHARE_PROXY_LOCATIONS", "us,in")
+    assert yt_engine._get_proxy_config_mode() == "webshare"
+    api_instance = yt_engine._build_transcript_api()
+    assert hasattr(api_instance, "fetch") and hasattr(api_instance, "list")
+    monkeypatch.delenv("WEBSHARE_PROXY_USERNAME")
+    monkeypatch.delenv("WEBSHARE_PROXY_PASSWORD")
+    monkeypatch.delenv("WEBSHARE_PROXY_LOCATIONS")
+
+    # 2. All 6 required error codes verified honestly
+    monkeypatch.setattr(yt_engine, "inspect_youtube_video_status", lambda vid: {"status": "ok", "title": "Test Video"})
+
+    class _RaiseApi:
+        def __init__(self, exc_factory):
+            self._exc_factory = exc_factory
+
+        def fetch(self, video_id, languages=None):
+            raise self._exc_factory(video_id)
+
+    for exc_factory, expected_status, expected_code in (
+        (lambda vid: IpBlocked(vid), 400, "YOUTUBE_IP_BLOCKED"),
+        (lambda vid: TranscriptsDisabled(vid), 400, "TRANSCRIPT_UNAVAILABLE"),
+        (lambda vid: AgeRestricted(vid), 400, "VIDEO_PRIVATE"),
+        (lambda vid: VideoUnavailable(vid), 404, "VIDEO_NOT_FOUND"),
+        (lambda vid: RequestsTimeout("timed out"), 504, "API_TIMEOUT"),
+    ):
+        monkeypatch.setattr(yt_engine, "_build_transcript_api", lambda ef=exc_factory: _RaiseApi(ef))
+        r = client.post("/api/docs/youtube", json={"url": "https://youtu.be/dQw4w9WgXcQ"}, headers=h)
+        assert r.status_code == expected_status, f"{expected_code}: got {r.status_code} {r.text}"
+        assert expected_code in r.json()["detail"]
+
+    # Private / deleted video status from YouTube Data API v3 inspector
+    monkeypatch.setattr(
+        yt_engine,
+        "inspect_youtube_video_status",
+        lambda vid: {"status": "private", "code": "VIDEO_PRIVATE", "error": "Private video."},
+    )
+    r_priv = client.post("/api/docs/youtube", json={"url": "https://youtu.be/dQw4w9WgXcQ"}, headers=h)
+    assert r_priv.status_code == 400
+    assert "VIDEO_PRIVATE" in r_priv.json()["detail"]
+
+    # API_KEY_MISSING when transcript exists cleanly but no AI key is configured
+    monkeypatch.setattr(yt_engine, "inspect_youtube_video_status", lambda vid: {"status": "ok", "title": "OS Lecture"})
+    monkeypatch.setattr(yt_engine.ai_gateway, "is_available", lambda: False)
+    r_nokey = client.post(
+        "/api/docs/youtube",
+        json={
+            "url": "https://youtu.be/dQw4w9WgXcQ",
+            "transcript_text": "Operating systems manage CPU scheduling, virtual memory, and disk synchronization.",
+        },
+        headers=h,
+    )
+    assert r_nokey.status_code == 503
+    assert "API_KEY_MISSING" in r_nokey.json()["detail"]
+
+    # 3. Authorized YouTube Captions API v3 extraction path (without AI fake fallback)
+    monkeypatch.setattr(yt_engine.ai_gateway, "is_available", lambda: True)
+    monkeypatch.setattr(
+        yt_engine.ai_gateway,
+        "analyze_youtube_transcript",
+        lambda transcript, video_title, video_id, provider="auto", target_language="English": {
+            "title": video_title,
+            "overview": "Captions API overview.",
+            "key_concepts": ["Captions"],
+            "timestamp_notes": [],
+            "study_summary": transcript,
+            "important_questions": [],
+            "revision_anchors": [],
+        },
+    )
+
+    class _MockHttpResp:
+        def __init__(self, status_code: int, json_data=None, text: str = ""):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.text = text
+
+        def json(self):
+            return self._json
+
+    def _fake_httpx_get(url, params=None, headers=None, timeout=5.0):
+        if url.endswith("/youtube/v3/captions"):
+            return _MockHttpResp(200, {"items": [{"id": "cap-1", "snippet": {"language": "en"}}]})
+        if "/youtube/v3/captions/cap-1" in url:
+            return _MockHttpResp(200, text="1\n00:00:00,000 --> 00:00:03,000\nAuthorized caption line one.\n")
+        return _MockHttpResp(404)
+
+    monkeypatch.setattr(yt_engine.httpx, "get", _fake_httpx_get)
+    r_cap = client.post(
+        "/api/docs/youtube",
+        json={"url": "https://youtu.be/dQw4w9WgXcQ", "youtube_oauth_token": "ya29.test-oauth"},
+        headers=h,
+    )
+    assert r_cap.status_code == 200
+    cap_body = r_cap.json()
+    assert cap_body["transcript_extracted"] is True
+    assert cap_body["transcript_source"] == "youtube_captions_api"
+    assert "Authorized caption line one." in cap_body["study_summary"]
 
 
 
