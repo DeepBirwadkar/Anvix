@@ -146,6 +146,7 @@ class YouTubeRequest(BaseModel):
     url: str
     provider: Optional[str] = "auto"
     transcript_text: Optional[str] = None
+    target_language: Optional[str] = "English"
 
 
 class DocChatRequest(BaseModel):
@@ -681,13 +682,14 @@ def compare_materials(
 
 
 @router.post("/youtube")
+@router.post("/url")
 def analyze_youtube(
     req: YouTubeRequest,
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """
-    Extracts spoken transcript and generates comprehensive lecture notes.
-    Stores the processed material as a queryable document in the user's library.
+    Extracts spoken YouTube transcript or public web page/PDF URL content,
+    translates into the requested language, and generates comprehensive study material.
     """
     effective_user_id = _resolve_auth_user_id(current_user)
     usage_service.verify_entitlement(effective_user_id, "youtube")
@@ -696,9 +698,10 @@ def analyze_youtube(
         url=req.url,
         provider=req.provider or "auto",
         transcript_text=req.transcript_text,
+        target_language=req.target_language or "English",
     )
     if not result.get("success"):
-        err_msg = result.get("error", "Could not retrieve video transcript.")
+        err_msg = result.get("error", "Could not retrieve URL content.")
         err_code = result.get("code", "YOUTUBE_ERROR")
         raise HTTPException(status_code=400, detail=f"{err_msg} [code: {err_code}]")
 
@@ -709,8 +712,10 @@ def analyze_youtube(
     )
 
     doc_id = str(uuid.uuid4())
+    source_type = result.get("source_type", "youtube")
+    source_label = "Web Translation & Notes" if source_type == "web" else "YouTube Lecture"
     video_id = result.get("video_id", "unknown")
-    title = result.get("title") or f"YouTube Lecture ({video_id})"
+    title = result.get("title") or (f"YouTube Lecture ({video_id})" if source_type == "youtube" else "Web Study Notes")
     full_text = result.get("study_summary", "") or result.get("overview", "") or ""
 
     key_concepts_text = ""
@@ -743,21 +748,21 @@ def analyze_youtube(
         "id": doc_id,
         "user_id": effective_user_id,
         "filename": title,
-        "extension": "youtube",
+        "extension": source_type,
         "size_kb": round(len(full_text.encode()) / 1024, 1),
-        "subject": "YouTube Lecture",
+        "subject": source_label,
         "upload_date": datetime.now(timezone.utc).isoformat(),
         "total_words": word_count,
         "chunk_count": len(chunks) if chunks else 1,
         "preview": result.get("overview", "")[:200],
         "full_text": full_text,
         "status": "ready",
-        "source_type": "youtube",
+        "source_type": source_type,
         "video_id": video_id,
-        "source_url": req.url,
+        "source_url": result.get("source_url", req.url),
     }
 
-    final_chunks = chunks if chunks else [{"chunk_id": f"{doc_id}_c0", "doc_id": doc_id, "text": full_text[:4000], "section": "Full Transcript"}]
+    final_chunks = chunks if chunks else [{"chunk_id": f"{doc_id}_c0", "doc_id": doc_id, "text": full_text[:4000], "section": "Full Content"}]
     _documents[doc_id] = doc_record
     _document_chunks[doc_id] = final_chunks
     _save_persisted_docs()
@@ -768,8 +773,8 @@ def analyze_youtube(
                 "id": doc_id,
                 "user_id": effective_user_id,
                 "filename": title,
-                "subject": "YouTube Lecture",
-                "file_type": "youtube",
+                "subject": source_label,
+                "file_type": source_type,
                 "file_size_kb": doc_record["size_kb"],
                 "status": "ready",
                 "summary_json": {"preview": doc_record["preview"][:400]},
@@ -783,15 +788,15 @@ def analyze_youtube(
             if chunk_rows:
                 supabase.table("document_chunks").insert(chunk_rows).execute()
         except Exception as e:
-            logger.warning(f"[docs] YouTube Supabase sync notice: {e}")
+            logger.warning(f"[docs] URL Supabase sync notice: {e}")
 
     result["doc_id"] = doc_id
     result["document"] = {
         "id": doc_id,
         "filename": title,
-        "extension": "youtube",
+        "extension": source_type,
         "size_kb": doc_record["size_kb"],
-        "subject": "YouTube Lecture",
+        "subject": source_label,
         "chunk_count": doc_record["chunk_count"],
         "total_words": word_count,
         "preview": doc_record["preview"],

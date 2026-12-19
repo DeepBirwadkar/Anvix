@@ -1143,35 +1143,81 @@ Structure your comparative analysis:
     )
 
 
+def _language_instruction(target_language: str) -> str:
+    lang = (target_language or "English").strip()
+    if lang.lower() in ("original", "auto", "same"):
+        return "Keep the output in the original source language."
+    return f"Translate all extracted content and write ALL JSON values (title, overview, key_concepts, timestamp_notes, study_summary, important_questions, revision_anchors) in {lang}."
+
+
+def _parse_url_analysis_json(
+    raw: str,
+    fallback_title: str,
+    fallback_disclaimer: str,
+    fallback_text: str,
+    target_language: str = "English",
+) -> Dict[str, Any]:
+    clean = (raw or "").strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\n?", "", clean)
+        clean = re.sub(r"\n?```$", "", clean).strip()
+    try:
+        parsed = json.loads(clean)
+        if isinstance(parsed, dict):
+            parsed.setdefault("title", fallback_title)
+            parsed.setdefault("disclaimer", fallback_disclaimer)
+            parsed.setdefault("translated_to", target_language)
+            return parsed
+    except Exception:
+        pass
+    return {
+        "title": fallback_title,
+        "disclaimer": fallback_disclaimer,
+        "translated_to": target_language,
+        "overview": (clean or fallback_text)[:400],
+        "key_concepts": [],
+        "timestamp_notes": [],
+        "study_summary": clean or fallback_text[:2000],
+        "important_questions": [],
+        "revision_anchors": [],
+    }
+
+
 def analyze_youtube_transcript(
     transcript: str,
     video_title: str = "YouTube Lecture",
     video_id: str = "",
-    provider: str = "auto"
+    provider: str = "auto",
+    target_language: str = "English",
 ) -> Dict[str, Any]:
     """
-    Processes available YouTube video transcript.
+    Processes available YouTube video transcript and translates/structures it into study material.
     Explicitly clarifies that AI analyzed the transcript/metadata, not direct video footage.
     """
+    lang_note = _language_instruction(target_language)
+    fallback_disclaimer = "Analysis generated strictly from the video transcript and metadata. AI did not stream or view raw video frames."
     prompt = f"""You are Anvix Lecture Distiller. You have received the verified spoken transcript from the YouTube video '{video_title}' (ID: {video_id}).
+{lang_note}
 
 TRANSCRIPT EXCERPT:
 \"\"\"
 {transcript[:11000]}
 \"\"\"
 
-Analyze this transcript and return valid JSON with:
+Analyze this transcript thoroughly and return valid JSON with:
 {{
   "title": "{video_title}",
-  "disclaimer": "Analysis generated strictly from the video transcript and metadata. AI did not stream or view raw video frames.",
-  "overview": "2-3 sentence summary of the lecture",
-  "key_concepts": ["Concept 1", "Concept 2", "Concept 3"],
+  "detected_language": "Source language detected",
+  "translated_to": "{target_language}",
+  "disclaimer": "{fallback_disclaimer}",
+  "overview": "3-4 sentence comprehensive summary covering everything discussed",
+  "key_concepts": ["Concept 1", "Concept 2", "Concept 3", "Concept 4"],
   "timestamp_notes": [
-    {{"point": "Key insight or topic discussed in the lecture", "detail": "Elaboration from transcript"}}
+    {{"point": "Key insight or topic discussed in the lecture", "detail": "Detailed explanation and examples from transcript"}}
   ],
-  "study_summary": "Clean markdown summary of the video content",
+  "study_summary": "Comprehensive structured markdown summary covering all key definitions, steps, facts, and examples",
   "important_questions": [
-    {{"question": "Exam-relevant question based on the lecture", "answer": "Answer based on transcript"}}
+    {{"question": "Exam-relevant question based on the lecture", "answer": "Complete answer based on transcript"}}
   ],
   "revision_anchors": ["Anchor point 1", "Anchor point 2", "Anchor point 3"]
 }}
@@ -1183,35 +1229,64 @@ Return ONLY valid JSON without code blocks."""
             system_prompt="Return only valid JSON.",
             provider=provider,
             temperature=0.4,
-            max_tokens=2400,
+            max_tokens=2800,
             raise_on_offline=True,
         )
     except Exception:
-        return {
-            "title": video_title,
-            "disclaimer": "Analysis generated from the video transcript and metadata. AI did not stream or view raw video frames.",
-            "overview": transcript[:400],
-            "key_concepts": [],
-            "study_summary": transcript[:1500],
-            "important_questions": [],
-            "revision_anchors": []
-        }
-    clean = raw.strip()
-    if clean.startswith("```"):
-        clean = re.sub(r"^```(?:json)?\n?", "", clean)
-        clean = re.sub(r"\n?```$", "", clean)
+        return _parse_url_analysis_json("", video_title, fallback_disclaimer, transcript, target_language)
+    return _parse_url_analysis_json(raw, video_title, fallback_disclaimer, transcript, target_language)
+
+
+def analyze_web_url_content(
+    text: str,
+    page_title: str = "Web Resource",
+    source_url: str = "",
+    provider: str = "auto",
+    target_language: str = "English",
+) -> Dict[str, Any]:
+    """
+    Extracts, translates, and summarizes all key information from any fetched web page or PDF URL.
+    """
+    lang_note = _language_instruction(target_language)
+    fallback_disclaimer = f"Analysis extracted and translated strictly from the fetched URL content ({source_url})."
+    prompt = f"""You are Anvix Universal Web & Knowledge Translator. You have received extracted text from the webpage '{page_title}' ({source_url}).
+{lang_note}
+
+PAGE CONTENT EXCERPT:
+\"\"\"
+{text[:12000]}
+\"\"\"
+
+Extract ALL key information, translate if needed, and return ONLY valid JSON with:
+{{
+  "title": "Translated title for {page_title}",
+  "detected_language": "Original language of the webpage (e.g. English, Hindi, Spanish, Japanese)",
+  "translated_to": "{target_language}",
+  "disclaimer": "{fallback_disclaimer}",
+  "overview": "Clear 3-4 sentence overview explaining what this page covers and its main takeaways",
+  "key_concepts": ["Key topic/term 1", "Key topic/term 2", "Key topic/term 3", "Key topic/term 4"],
+  "timestamp_notes": [
+    {{"point": "Section or major topic on the page", "detail": "Thorough explanation, facts, formulas, or steps from the page"}}
+  ],
+  "study_summary": "Complete structured markdown guide containing all important facts, explanations, definitions, and takeaways from this URL",
+  "important_questions": [
+    {{"question": "Important question testing understanding of this page", "answer": "Clear answer from the page content"}}
+  ],
+  "revision_anchors": ["Key takeaway 1", "Key takeaway 2", "Key takeaway 3"]
+}}"""
+
     try:
-        return json.loads(clean)
+        raw = chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            system_prompt="Return only valid JSON.",
+            provider=provider,
+            temperature=0.35,
+            max_tokens=3000,
+            raise_on_offline=True,
+        )
     except Exception:
-        return {
-            "title": video_title,
-            "disclaimer": "Analysis generated strictly from the video transcript and metadata. AI did not stream or view raw video frames.",
-            "overview": raw[:300],
-            "key_concepts": [],
-            "study_summary": raw,
-            "important_questions": [],
-            "revision_anchors": []
-        }
+        return _parse_url_analysis_json("", page_title, fallback_disclaimer, text, target_language)
+    return _parse_url_analysis_json(raw, page_title, fallback_disclaimer, text, target_language)
 
 
 def analyze_youtube_url_via_gemini(
@@ -1219,6 +1294,7 @@ def analyze_youtube_url_via_gemini(
     video_title: str = "YouTube Lecture",
     video_id: str = "",
     model: Optional[str] = None,
+    target_language: str = "English",
 ) -> Dict[str, Any]:
     """
     Uses Google Gemini's official YouTube file_uri support to analyze a public YouTube link
@@ -1228,18 +1304,22 @@ def analyze_youtube_url_via_gemini(
     if not gemini_k:
         raise RuntimeError("Gemini API key not configured.")
     mdl = (model or get_gemini_model() or GEMINI_DEFAULT_MODEL).strip()
+    lang_note = _language_instruction(target_language)
 
     prompt = f"""You are Anvix Lecture Distiller. Analyze this public YouTube lecture video ('{video_title}', ID: {video_id}).
+{lang_note}
 Return ONLY valid JSON with:
 {{
   "title": "{video_title}",
+  "detected_language": "Spoken language of the video",
+  "translated_to": "{target_language}",
   "disclaimer": "Analysis generated via Google Gemini directly from the public YouTube video URL.",
-  "overview": "2-3 sentence summary of the lecture",
+  "overview": "3-4 sentence comprehensive summary of the lecture",
   "key_concepts": ["Concept 1", "Concept 2", "Concept 3"],
   "timestamp_notes": [
     {{"point": "Key insight or topic discussed in the lecture", "detail": "Clear explanation based on the video"}}
   ],
-  "study_summary": "Clean structured markdown summary of the lecture content",
+  "study_summary": "Clean structured markdown summary of all information in the video",
   "important_questions": [
     {{"question": "Exam-relevant question based on the lecture", "answer": "Answer grounded in the lecture"}}
   ],
@@ -1262,7 +1342,7 @@ Return ONLY valid JSON with:
                 ],
                 "generationConfig": {
                     "temperature": 0.4,
-                    "maxOutputTokens": 2400,
+                    "maxOutputTokens": 2800,
                     "responseMimeType": "application/json",
                 },
             },

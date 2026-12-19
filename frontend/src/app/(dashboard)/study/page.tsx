@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/Input";
 import {
   UploadCloud,
   Video,
+  Globe,
   BookOpen,
   MessageSquare,
   AlertCircle,
@@ -150,8 +151,9 @@ export default function StudyWorkspacePage() {
   const [uploadLoading, setUploadLoading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
 
-  // YouTube state
+  // YouTube / Universal URL state
   const [ytUrl, setYtUrl] = useState("");
+  const [targetLanguage, setTargetLanguage] = useState("English");
   const [ytTranscript, setYtTranscript] = useState("");
   const [showManualTranscript, setShowManualTranscript] = useState(false);
   const [ytLoading, setYtLoading] = useState(false);
@@ -326,17 +328,14 @@ export default function StudyWorkspacePage() {
         provider: provider,
         user_id: user?.id || "",
         transcript_text: ytTranscript.trim() || undefined,
+        target_language: targetLanguage,
       });
       setYtResult(res);
 
-      // Backend returns doc_id for the newly registered YouTube material.
-      // Set it as the selected document immediately so all AI action buttons activate.
+      // Register in library while keeping the rich translated output visible on this tab
       if (res?.doc_id) {
         setSelectedDocId(res.doc_id);
-        // Refresh library so the new doc appears; pass the id to preserve selection.
         refreshLibrary(res.doc_id);
-        // Switch to library tab so the user can see and confirm their material.
-        setActiveTab("library");
       }
     } catch (err: unknown) {
       const msg = extractErrorMessage(err);
@@ -345,7 +344,8 @@ export default function StudyWorkspacePage() {
         msg.includes("YOUTUBE_TIMEOUT") ||
         msg.includes("NO_TRANSCRIPT_FOUND") ||
         msg.includes("TRANSCRIPTS_DISABLED") ||
-        /blocking requests from your ip|cloud provider|paste the text below|timed out|failed to fetch|cannot reach/i.test(msg)
+        msg.includes("WEB_FETCH") ||
+        /blocking requests from your ip|cloud provider|paste the text below|timed out|failed to fetch|cannot reach|paste the page text/i.test(msg)
       ) {
         setShowManualTranscript(true);
       }
@@ -585,7 +585,7 @@ export default function StudyWorkspacePage() {
       <div className="flex items-center gap-2 p-1.5 rounded-2xl bg-[#fff1c2] border-2 border-[#1d1b2e] overflow-x-auto no-scrollbar shadow-[0_3px_0_#1d1b2e]">
         {[
           { id: "upload", label: "Upload Material", icon: UploadCloud },
-          { id: "youtube", label: "Paste YouTube Link", icon: Video },
+          { id: "youtube", label: "Paste Any URL", icon: Globe },
           { id: "library", label: `Library (${library.length})`, icon: BookOpen },
           { id: "chat", label: "Document Chat (RAG)", icon: MessageSquare },
         ].map((tab) => {
@@ -689,83 +689,115 @@ export default function StudyWorkspacePage() {
         </div>
       )}
 
-      {/* TAB CONTENT: YOUTUBE LINK INPUT */}
+      {/* TAB CONTENT: UNIVERSAL WEB & YOUTUBE URL INPUT */}
       {activeTab === "youtube" && (
         <div className="p-6 md:p-8 rounded-3xl bg-[#fffdf7] border-[2.5px] border-[#1d1b2e] space-y-6 shadow-[0_6px_0_#1d1b2e]">
-          <div className="max-w-xl space-y-1.5">
+          <div className="max-w-2xl space-y-1.5">
             <h2 className="text-lg font-display font-bold text-[#1d1b2e] flex items-center gap-2">
-              <Video className="w-5 h-5 text-[#ffc53d]" />
-              Paste YouTube Lecture Link
+              <Globe className="w-5 h-5 text-[#ffc53d]" />
+              Paste Any URL (Webpage, Article, PDF or YouTube)
             </h2>
             <p className="text-[#5b5670] text-xs leading-relaxed font-medium">
-              Extract subtitles and transcript to generate structured lecture notes, key concepts, and exam questions.
+              Paste any website, Wikipedia, docs, PDF, or YouTube link — ANVIX extracts the full content, translates it into your language, and generates detailed notes, key concepts, and Q&amp;A.
             </p>
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-2.5 max-w-2xl">
+          <div className="flex flex-col sm:flex-row gap-2.5 max-w-3xl">
             <input
               type="text"
               value={ytUrl}
               onChange={(e) => setYtUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=... or https://youtu.be/..."
+              placeholder="https://en.wikipedia.org/..., article URL, PDF URL, or YouTube link"
               className="flex-1 h-11 px-4 rounded-xl bg-[#fffdf7] border-2 border-[#1d1b2e] text-[#1d1b2e] placeholder:text-[#5b5670] text-sm focus:outline-none shadow-[0_2px_0_#1d1b2e] font-medium"
             />
+            <select
+              value={targetLanguage}
+              onChange={(e) => setTargetLanguage(e.target.value)}
+              aria-label="Output Language"
+              className="h-11 px-3 rounded-xl bg-[#fff1c2] border-2 border-[#1d1b2e] text-[#1d1b2e] text-xs font-bold focus:outline-none shadow-[0_2px_0_#1d1b2e] cursor-pointer"
+            >
+              <option value="English">Translate → English</option>
+              <option value="Hindi">Translate → Hindi</option>
+              <option value="Marathi">Translate → Marathi</option>
+              <option value="Spanish">Translate → Spanish</option>
+              <option value="French">Translate → French</option>
+              <option value="German">Translate → German</option>
+              <option value="Original">Original Language</option>
+            </select>
             <Button
               variant="brand"
               size="md"
               onClick={handleYouTubeAnalyze}
               disabled={!ytUrl.trim() || ytLoading}
               loading={ytLoading}
-              loadingText="Extracting Transcript..."
-              icon={<Video className="w-4 h-4" />}
+              loadingText="Extracting & Translating..."
+              icon={<Globe className="w-4 h-4" />}
             >
-              Analyze Video
+              Analyze &amp; Translate
             </Button>
           </div>
 
-          <div className="max-w-2xl space-y-2">
+          <div className="max-w-3xl space-y-2">
             <button
               type="button"
               onClick={() => setShowManualTranscript((v) => !v)}
               className="text-xs font-bold text-[#1d1b2e] underline decoration-[#ffc53d] decoration-2 underline-offset-4 cursor-pointer"
             >
-              {showManualTranscript ? "Hide manual transcript box" : "YouTube blocked cloud fetch? Paste transcript manually"}
+              {showManualTranscript ? "Hide manual text/transcript box" : "Site blocked or JS-only? Paste page text or transcript manually"}
             </button>
             {showManualTranscript && (
               <div className="space-y-1.5">
                 <p className="text-[11px] text-[#5b5670] font-medium">
-                  On YouTube click <strong>...more</strong> → <strong>Show transcript</strong>, copy the text, paste it here, and click <strong>Analyze Video</strong>.
+                  If a site requires login or YouTube blocks cloud fetch without a Gemini key, paste the text/transcript here and click <strong>Analyze &amp; Translate</strong>.
                 </p>
                 <textarea
                   rows={5}
                   value={ytTranscript}
                   onChange={(e) => setYtTranscript(e.target.value)}
-                  placeholder="Paste the YouTube lecture transcript here..."
+                  placeholder="Paste webpage text or YouTube transcript here..."
                   className="w-full p-3.5 rounded-xl bg-[#fffdf7] border-2 border-[#1d1b2e] text-[#1d1b2e] placeholder:text-[#5b5670] text-xs leading-relaxed focus:outline-none shadow-[0_2px_0_#1d1b2e] font-medium resize-y"
                 />
               </div>
             )}
           </div>
 
-          {/* YouTube Analysis Output */}
+          {/* URL Analysis & Translation Output */}
           {ytResult && (
             <motion.div
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               className="p-6 rounded-2xl bg-[#fffdf7] border-2 border-[#1d1b2e] shadow-[0_4px_0_#1d1b2e] space-y-4"
             >
-              <div className="flex items-center justify-between border-b-2 border-[#1d1b2e] pb-3">
-                <h3 className="text-base font-display font-bold text-[#1d1b2e]">{ytResult.title}</h3>
-                <Badge variant="success" size="sm">
-                  TRANSCRIPT VERIFIED
-                </Badge>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#1d1b2e] pb-3">
+                <div>
+                  <h3 className="text-base font-display font-bold text-[#1d1b2e]">{ytResult.title}</h3>
+                  {ytResult.source_url && (
+                    <p className="text-[11px] text-[#5b5670] font-mono truncate max-w-md">{ytResult.source_url}</p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="success" size="sm">
+                    {ytResult.translated_to ? `OUTPUT: ${String(ytResult.translated_to).toUpperCase()}` : "EXTRACTED & VERIFIED"}
+                  </Badge>
+                  {ytResult.doc_id && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setActiveTab("library")}
+                    >
+                      Open in Library →
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {/* Mandatory Disclaimer */}
               <div className="flex items-start gap-2.5 p-3 rounded-xl bg-[#fff1c2] text-xs text-[#1d1b2e] border-2 border-[#1d1b2e] font-medium">
                 <Lightbulb className="w-4 h-4 text-[#ffc53d] shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-bold text-[#1d1b2e]">Transparency: </span>
+                  <span className="font-bold text-[#1d1b2e]">Source &amp; Language: </span>
+                  {ytResult.detected_language ? `Detected ${ytResult.detected_language}. ` : ""}
                   {ytResult.disclaimer}
                 </div>
               </div>
@@ -801,12 +833,51 @@ export default function StudyWorkspacePage() {
                 </div>
               )}
 
+              {ytResult.timestamp_notes?.length > 0 && (
+                <div className="space-y-2 pt-2 border-t-2 border-[#1d1b2e]">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-[#5b5670]">Detailed Information Breakdown</h4>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {ytResult.timestamp_notes.map((item: { point?: string; detail?: string }, idx: number) => (
+                      <div key={idx} className="p-3 rounded-xl bg-[#fff7e8] border border-[#1d1b2e]/30 space-y-1">
+                        <div className="text-xs font-bold text-[#1d1b2e]">{item?.point || `Section ${idx + 1}`}</div>
+                        <p className="text-xs text-[#3c3852] leading-relaxed">{item?.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {ytResult.study_summary && (
                 <div className="space-y-1.5 pt-2 border-t-2 border-[#1d1b2e]">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-[#5b5670]">Study Summary</h4>
-                  <div className="p-4 rounded-xl bg-[#fff1c2] text-xs font-mono text-[#1d1b2e] whitespace-pre-wrap leading-relaxed max-h-60 overflow-y-auto border-2 border-[#1d1b2e]">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-[#5b5670]">Complete Translated Summary &amp; Notes</h4>
+                  <div className="p-4 rounded-xl bg-[#fff1c2] text-xs font-mono text-[#1d1b2e] whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto border-2 border-[#1d1b2e]">
                     {ytResult.study_summary}
                   </div>
+                </div>
+              )}
+
+              {ytResult.important_questions?.length > 0 && (
+                <div className="space-y-2 pt-2 border-t-2 border-[#1d1b2e]">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-[#5b5670]">Important Questions &amp; Answers</h4>
+                  <div className="space-y-2">
+                    {ytResult.important_questions.map((qa: { question?: string; answer?: string }, idx: number) => (
+                      <div key={idx} className="p-3 rounded-xl bg-[#fff7e8] border border-[#1d1b2e]/30 space-y-1">
+                        <div className="text-xs font-bold text-[#1d1b2e]">Q{idx + 1}: {qa?.question}</div>
+                        <p className="text-xs text-[#3c3852] leading-relaxed">{qa?.answer}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {ytResult.revision_anchors?.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t-2 border-[#1d1b2e]">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-[#5b5670]">Quick Revision Anchors</h4>
+                  <ul className="list-disc pl-5 space-y-1 text-xs text-[#3c3852] font-medium">
+                    {ytResult.revision_anchors.map((anchor: string, idx: number) => (
+                      <li key={idx}>{anchor}</li>
+                    ))}
+                  </ul>
                 </div>
               )}
             </motion.div>

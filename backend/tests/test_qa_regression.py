@@ -412,7 +412,7 @@ def test_youtube_ip_block_and_manual_transcript_fallback(monkeypatch):
     monkeypatch.setattr(
         yt_engine.ai_gateway,
         "analyze_youtube_transcript",
-        lambda transcript, video_title, video_id, provider="auto": {
+        lambda transcript, video_title, video_id, provider="auto", target_language="English": {
             "title": video_title,
             "overview": "Process scheduling and context switching explained.",
             "key_concepts": [{"title": "Context Switch", "explanation": "Saving PCB state."}],
@@ -450,7 +450,7 @@ def test_youtube_link_only_auto_fallback_via_gemini_byok(monkeypatch):
 
     captured = {}
 
-    def _fake_gemini_yt(youtube_url, video_title="YouTube Lecture", video_id="", model=None):
+    def _fake_gemini_yt(youtube_url, video_title="YouTube Lecture", video_id="", model=None, target_language="English"):
         captured["key"] = yt_engine.ai_gateway.get_gemini_key()
         captured["url"] = youtube_url
         return {
@@ -489,6 +489,65 @@ def test_youtube_link_only_auto_fallback_via_gemini_byok(monkeypatch):
     assert captured["url"] == "https://www.youtube.com/watch?v=PRp5Y543LN0"
 
     client.delete("/api/user/api-keys", headers=h_gemini)
+
+
+def test_universal_web_url_translation_and_ssrf_guard(monkeypatch):
+    import app.engines.youtube_engine as yt_engine
+
+    h = auth_headers("web-student-1", "web1@anvix.ai")
+
+    # 1. SSRF guard must block private/loopback/cloud-metadata URLs
+    for bad_url in (
+        "http://127.0.0.1:8000/health",
+        "http://localhost:3000",
+        "http://169.254.169.254/latest/meta-data/",
+    ):
+        bad_res = client.post("/api/docs/url", json={"url": bad_url}, headers=h)
+        assert bad_res.status_code == 400
+        assert "INVALID_URL" in bad_res.json()["detail"]
+
+    # 2. Valid public web URL extracts content and translates into target_language
+    monkeypatch.setattr(
+        yt_engine,
+        "_fetch_web_url_content",
+        lambda url: {
+            "success": True,
+            "url": "https://example.org/ai-notes",
+            "title": "Les Bases de l'IA",
+            "full_text": "L'intelligence artificielle transforme l'education moderne et l'apprentissage adaptatif.",
+            "word_count": 11,
+        },
+    )
+    monkeypatch.setattr(
+        yt_engine.ai_gateway,
+        "analyze_web_url_content",
+        lambda text, page_title, source_url, provider="auto", target_language="English": {
+            "title": "Basics of AI (Translated)",
+            "detected_language": "French",
+            "translated_to": target_language,
+            "overview": "Artificial intelligence transforms modern education and adaptive learning.",
+            "key_concepts": ["Adaptive Learning", "AI"],
+            "timestamp_notes": [{"point": "Overview", "detail": "Explains AI impact on learning."}],
+            "study_summary": "Complete translated notes on AI in education.",
+            "important_questions": [{"question": "How does AI help learning?", "answer": "Adaptive personalization."}],
+            "revision_anchors": ["AI personalizes learning"],
+        },
+    )
+
+    ok_res = client.post(
+        "/api/docs/url",
+        json={"url": "https://example.org/ai-notes", "target_language": "English"},
+        headers=h,
+    )
+    assert ok_res.status_code == 200
+    body = ok_res.json()
+    assert body["success"] is True
+    assert body["source_type"] == "web"
+    assert body["detected_language"] == "French"
+    assert body["translated_to"] == "English"
+    assert body["title"] == "Basics of AI (Translated)"
+    assert body["doc_id"]
+
 
 
 
