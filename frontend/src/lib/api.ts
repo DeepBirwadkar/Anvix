@@ -4,7 +4,17 @@
  * Automatically injects JWT Bearer token from localStorage if present.
  */
 
-const BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+function getApiBase(): string {
+  const configured = (process.env.NEXT_PUBLIC_API_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host.endsWith(".vercel.app")) {
+      return "https://anvix-seven.vercel.app";
+    }
+  }
+  return "http://localhost:8000";
+}
 
 type RequestOptions = Omit<RequestInit, "body"> & { body?: unknown };
 
@@ -82,7 +92,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const { body, headers, ...rest } = options;
   const authHeaders = getAuthHeader();
 
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     headers: {
       "Content-Type": "application/json",
       ...authHeaders,
@@ -110,7 +120,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 /** Upload a file (multipart/form-data with auth header). */
 async function upload<T>(path: string, formData: FormData): Promise<T> {
   const authHeaders = getAuthHeader();
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     method: "POST",
     headers: {
       ...authHeaders,
@@ -136,7 +146,7 @@ async function upload<T>(path: string, formData: FormData): Promise<T> {
 /** Download a binary file (e.g. DOCX/XLSX/PDF) with auth headers. */
 async function download(path: string): Promise<Blob> {
   const authHeaders = getAuthHeader();
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     method: "GET",
     headers: {
       ...authHeaders,
@@ -165,6 +175,8 @@ export const api = {
   delete:   <T>(path: string, opts?: RequestOptions) => request<T>(path, { method: "DELETE", ...opts }),
   upload:   <T>(path: string, formData: FormData) => upload<T>(path, formData),
   download,
-  /** Expose the base URL so components can construct URLs when needed. */
-  BASE,
+  /** Expose the resolved base URL dynamically for client/SSR diagnostics. */
+  get BASE() {
+    return getApiBase();
+  },
 };

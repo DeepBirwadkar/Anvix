@@ -383,11 +383,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
             if (sbError) {
               const sbMsg = sbError.message || "Registration failed.";
-              // Surface genuine auth/validation errors directly instead of falling back to unreachable backend
-              if (!/failed to fetch|network|fetch/i.test(sbMsg)) {
+              const isTransientOrRateLimit =
+                sbError.status === 429 ||
+                /failed to fetch|network|fetch|rate limit|too many/i.test(sbMsg);
+              // Surface non-rate-limit validation errors directly; allow 429/network to fall back to ANVIX backend signup
+              if (!isTransientOrRateLimit) {
                 return { success: false, error: sbMsg };
               }
-              console.warn("[Auth] Supabase signUp network notice:", sbMsg);
+              console.warn("[Auth] Supabase signUp fallback triggered:", sbMsg);
             } else if (sbData?.user) {
               authUserId = sbData.user.id;
               if (sbData.session) {
