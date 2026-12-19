@@ -198,7 +198,7 @@ export default function StudyWorkspacePage() {
           return null;
         });
       })
-      .catch(() => {});
+      .catch(() => { });
   };
 
   useEffect(() => {
@@ -208,7 +208,7 @@ export default function StudyWorkspacePage() {
           setAvailableProviders(res.providers);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   // When user switches or logs in/out, reset user-specific state and reload library
@@ -342,9 +342,10 @@ export default function StudyWorkspacePage() {
       const msg = extractErrorMessage(err);
       if (
         msg.includes("YOUTUBE_IP_BLOCKED") ||
+        msg.includes("YOUTUBE_TIMEOUT") ||
         msg.includes("NO_TRANSCRIPT_FOUND") ||
         msg.includes("TRANSCRIPTS_DISABLED") ||
-        /blocking requests from your ip|cloud provider|paste the text below/i.test(msg)
+        /blocking requests from your ip|cloud provider|paste the text below|timed out|failed to fetch|cannot reach/i.test(msg)
       ) {
         setShowManualTranscript(true);
       }
@@ -594,11 +595,10 @@ export default function StudyWorkspacePage() {
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`flex items-center gap-2 h-10 px-4 rounded-xl text-xs sm:text-[13px] font-bold transition-all whitespace-nowrap select-none ${
-                active
-                  ? "bg-[#ffc53d] text-[#1d1b2e] border-2 border-[#1d1b2e] shadow-[0_2px_0_#1d1b2e]"
-                  : "text-[#5b5670] hover:text-[#1d1b2e] hover:bg-[#fff7e8]"
-              }`}
+              className={`flex items-center gap-2 h-10 px-4 rounded-xl text-xs sm:text-[13px] font-bold transition-all whitespace-nowrap select-none ${active
+                ? "bg-[#ffc53d] text-[#1d1b2e] border-2 border-[#1d1b2e] shadow-[0_2px_0_#1d1b2e]"
+                : "text-[#5b5670] hover:text-[#1d1b2e] hover:bg-[#fff7e8]"
+                }`}
             >
               <Icon className={`w-4 h-4 shrink-0 ${active ? "text-[#1d1b2e]" : "text-[#5b5670]"}`} />
               <span>{tab.label}</span>
@@ -614,11 +614,10 @@ export default function StudyWorkspacePage() {
             onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
             onDragLeave={() => setDragging(false)}
             onDrop={handleDrop}
-            className={`relative flex flex-col items-center justify-center p-8 md:p-12 rounded-3xl border-[2.5px] border-dashed transition-all text-center ${
-              dragging
-                ? "border-[#ffc53d] bg-[#fff1c2]/50 scale-[1.01]"
-                : "border-[#1d1b2e] hover:bg-[#fff1c2]/20 bg-[#fffdf7] shadow-[0_6px_0_#1d1b2e]"
-            }`}
+            className={`relative flex flex-col items-center justify-center p-8 md:p-12 rounded-3xl border-[2.5px] border-dashed transition-all text-center ${dragging
+              ? "border-[#ffc53d] bg-[#fff1c2]/50 scale-[1.01]"
+              : "border-[#1d1b2e] hover:bg-[#fff1c2]/20 bg-[#fffdf7] shadow-[0_6px_0_#1d1b2e]"
+              }`}
           >
             {uploadLoading ? (
               <div className="flex flex-col items-center gap-3">
@@ -785,13 +784,13 @@ export default function StudyWorkspacePage() {
                         typeof kc === "string"
                           ? kc
                           : typeof kc === "object" && kc !== null
-                          ? String(
+                            ? String(
                               (kc as Record<string, unknown>).concept ??
-                                (kc as Record<string, unknown>).name ??
-                                (kc as Record<string, unknown>).title ??
-                                JSON.stringify(kc)
+                              (kc as Record<string, unknown>).name ??
+                              (kc as Record<string, unknown>).title ??
+                              JSON.stringify(kc)
                             )
-                          : String(kc);
+                            : String(kc);
                       return (
                         <span key={i} className="px-3 py-1 rounded-xl bg-[#fff1c2] border-2 border-[#1d1b2e] text-[#1d1b2e] text-xs font-bold shadow-[0_2px_0_#1d1b2e]">
                           {label}
@@ -842,11 +841,10 @@ export default function StudyWorkspacePage() {
                 <div
                   key={doc.id}
                   onClick={() => setSelectedDocId(doc.id)}
-                  className={`p-5 rounded-2xl border-2 border-[#1d1b2e] transition-all cursor-pointer flex flex-col justify-between group ${
-                    selectedDocId === doc.id
-                      ? "bg-[#fff1c2] shadow-[0_6px_0_#1d1b2e] translate-y-[-2px]"
-                      : "bg-[#fffdf7] shadow-[0_4px_0_#1d1b2e] hover:shadow-[0_6px_0_#1d1b2e] hover:translate-y-[-2px]"
-                  }`}
+                  className={`p-5 rounded-2xl border-2 border-[#1d1b2e] transition-all cursor-pointer flex flex-col justify-between group ${selectedDocId === doc.id
+                    ? "bg-[#fff1c2] shadow-[0_6px_0_#1d1b2e] translate-y-[-2px]"
+                    : "bg-[#fffdf7] shadow-[0_4px_0_#1d1b2e] hover:shadow-[0_6px_0_#1d1b2e] hover:translate-y-[-2px]"
+                    }`}
                 >
                   <div className="space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -889,7 +887,7 @@ export default function StudyWorkspacePage() {
                         size="sm"
                         onClick={(e) => {
                           e.stopPropagation();
-                          api.delete(`/api/docs/${doc.id}`).then(() => refreshLibrary()).catch(() => {});
+                          api.delete(`/api/docs/${doc.id}`).then(() => refreshLibrary()).catch(() => { });
                         }}
                         icon={<Trash2 className="w-3.5 h-3.5 text-[#5b5670] hover:text-red-500" />}
                         aria-label="Delete document"
@@ -947,11 +945,10 @@ export default function StudyWorkspacePage() {
                   className={`flex flex-col ${msg.role === "user" ? "items-end" : "items-start"}`}
                 >
                   <div
-                    className={`max-w-[85%] px-4 py-3 rounded-2xl text-xs sm:text-sm leading-relaxed border-2 border-[#1d1b2e] shadow-[0_3px_0_#1d1b2e] ${
-                      msg.role === "user"
-                        ? "bg-[#ffc53d] text-[#1d1b2e] font-bold"
-                        : "bg-[#fffdf7] text-[#1d1b2e]"
-                    }`}
+                    className={`max-w-[85%] px-4 py-3 rounded-2xl text-xs sm:text-sm leading-relaxed border-2 border-[#1d1b2e] shadow-[0_3px_0_#1d1b2e] ${msg.role === "user"
+                      ? "bg-[#ffc53d] text-[#1d1b2e] font-bold"
+                      : "bg-[#fffdf7] text-[#1d1b2e]"
+                      }`}
                   >
                     <p className="whitespace-pre-wrap">{msg.content}</p>
 
@@ -1240,11 +1237,10 @@ export default function StudyWorkspacePage() {
                     {m.options?.map((opt, oIdx) => (
                       <div
                         key={oIdx}
-                        className={`flex items-center justify-between p-2.5 rounded-xl border-2 border-[#1d1b2e] text-xs font-bold ${
-                          opt === m.correct_answer
-                            ? "bg-[#2fb27a]/20 text-[#1d1b2e] shadow-[0_2px_0_#1d1b2e]"
-                            : "bg-[#fff1c2] text-[#1d1b2e]"
-                        }`}
+                        className={`flex items-center justify-between p-2.5 rounded-xl border-2 border-[#1d1b2e] text-xs font-bold ${opt === m.correct_answer
+                          ? "bg-[#2fb27a]/20 text-[#1d1b2e] shadow-[0_2px_0_#1d1b2e]"
+                          : "bg-[#fff1c2] text-[#1d1b2e]"
+                          }`}
                       >
                         <span>{opt}</span>
                         {opt === m.correct_answer && <Check className="w-4 h-4 text-[#2fb27a] shrink-0 ml-1.5" />}
@@ -1310,17 +1306,17 @@ export default function StudyWorkspacePage() {
         featureName={upgradeReason.feature}
         limitMessage={upgradeReason.message}
       />
-          {/* ADA Voice Assistant Modal */}
+      {/* ADA Voice Assistant Modal */}
       <AdaAssistantModal
         open={adaOpen}
         onClose={() => setAdaOpen(false)}
         documentContext={
           selectedDoc
             ? {
-                id: selectedDoc.id,
-                title: selectedDoc.filename,
-                content: selectedDoc.preview || selectedDoc.filename,
-              }
+              id: selectedDoc.id,
+              title: selectedDoc.filename,
+              content: selectedDoc.preview || selectedDoc.filename,
+            }
             : undefined
         }
       />

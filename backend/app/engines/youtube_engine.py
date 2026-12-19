@@ -7,6 +7,7 @@ import os
 import re
 from typing import Dict, Any, Optional
 import httpx
+from requests import Session, Timeout as RequestsTimeout, RequestException
 from youtube_transcript_api import (
     YouTubeTranscriptApi,
     TranscriptsDisabled,
@@ -17,6 +18,14 @@ from youtube_transcript_api import (
 )
 
 from app.services import ai_gateway
+
+
+class _BoundedTimeoutSession(Session):
+    """requests.Session enforcing a bounded timeout so cloud IP hangs cannot trigger 504s."""
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", 4.5)
+        return super().request(method, url, **kwargs)
 
 YOUTUBE_URL_REGEX = re.compile(
     r"(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})"
@@ -35,16 +44,18 @@ def extract_video_id(url_or_id: str) -> Optional[str]:
 
 
 def _build_transcript_api() -> YouTubeTranscriptApi:
+    http_client = _BoundedTimeoutSession()
     proxy_url = (os.getenv("YOUTUBE_PROXY_URL") or "").strip()
     if proxy_url:
         try:
             from youtube_transcript_api.proxies import GenericProxyConfig
             return YouTubeTranscriptApi(
-                proxy_config=GenericProxyConfig(http_url=proxy_url, https_url=proxy_url)
+                proxy_config=GenericProxyConfig(http_url=proxy_url, https_url=proxy_url),
+                http_client=http_client,
             )
         except Exception:
             pass
-    return YouTubeTranscriptApi()
+    return YouTubeTranscriptApi(http_client=http_client)
 
 
 def _fetch_oembed_title(video_id: str) -> str:
@@ -123,6 +134,13 @@ def fetch_transcript_text(video_id: str) -> Dict[str, Any]:
             "video_id": video_id,
             "error": "YouTube blocked automatic transcript requests from our cloud server IP. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
             "code": "YOUTUBE_IP_BLOCKED"
+        }
+    except (RequestsTimeout, RequestException):
+        return {
+            "success": False,
+            "video_id": video_id,
+            "error": "Timed out fetching captions from YouTube on the cloud server. Open the video on YouTube, click '...more -> Show transcript', and paste the text below to analyze it.",
+            "code": "YOUTUBE_TIMEOUT"
         }
     except Exception as e:
         raw_err = str(e)

@@ -113,13 +113,27 @@ async function _fetchWithAuthRetry(
   path: string,
   buildInit: (authHeaders: Record<string, string>) => RequestInit
 ): Promise<Response> {
-  const url = `${getApiBase()}${path}`;
+  const apiBase = getApiBase();
+  const url = `${apiBase}${path}`;
   const authHeaders = getAuthHeader();
-  const res = await fetch(url, buildInit(authHeaders));
+
+  const doFetch = async (hdrs: Record<string, string>): Promise<Response> => {
+    try {
+      return await fetch(url, buildInit(hdrs));
+    } catch (err: unknown) {
+      const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(apiBase);
+      const hint = isLocal
+        ? `Cannot reach local backend at ${apiBase}. Make sure the backend server is running.`
+        : `Cannot reach ANVIX API (${apiBase}). The server may have timed out or blocked the request—please wait a moment and try again.`;
+      throw new ApiError(hint, 0);
+    }
+  };
+
+  const res = await doFetch(authHeaders);
   if (res.status === 401) {
     const freshToken = await _tryRefreshSupabaseToken(authHeaders["Authorization"]);
     if (freshToken && `Bearer ${freshToken}` !== authHeaders["Authorization"]) {
-      return fetch(url, buildInit({ ...authHeaders, Authorization: `Bearer ${freshToken}` }));
+      return doFetch({ ...authHeaders, Authorization: `Bearer ${freshToken}` });
     }
   }
   return res;
