@@ -87,7 +87,7 @@ export default function ProfilePage() {
   const [xaiKeyInput, setXaiKeyInput] = useState("");
   const [xaiModelInput, setXaiModelInput] = useState("grok-beta");
   const [geminiKeyInput, setGeminiKeyInput] = useState("");
-  const [geminiModelInput, setGeminiModelInput] = useState("gemini-2.5-flash");
+  const [geminiModelInput, setGeminiModelInput] = useState("gemini-3.5-flash-lite");
   const [customBaseUrl, setCustomBaseUrl] = useState("");
   const [customKeyInput, setCustomKeyInput] = useState("");
   const [customModelInput, setCustomModelInput] = useState("");
@@ -114,7 +114,7 @@ export default function ProfilePage() {
         setGroqModelInput(res.groq_model || "llama-3.3-70b-versatile");
         setOpenaiModelInput(res.openai_model || "gpt-4o-mini");
         setXaiModelInput(res.xai_model || "grok-beta");
-        setGeminiModelInput(res.gemini_model || "gemini-2.5-flash");
+        setGeminiModelInput(res.gemini_model || "gemini-3.5-flash-lite");
         setCustomBaseUrl(res.custom_base_url || "");
         setCustomModelInput(res.custom_model || "");
       }
@@ -482,7 +482,7 @@ export default function ProfilePage() {
                   size="sm"
                   onClick={() => {
                     setPreferredProvider("gemini");
-                    setGeminiModelInput("gemini-2.5-flash");
+                    setGeminiModelInput("gemini-3.5-flash-lite");
                   }}
                 >
                   Preset: Gemini
@@ -603,7 +603,7 @@ export default function ProfilePage() {
                   type="text"
                   value={geminiModelInput}
                   onChange={(e) => setGeminiModelInput(e.target.value)}
-                  placeholder="Model (e.g. gemini-2.5-flash)"
+                  placeholder="Model (e.g. gemini-3.5-flash-lite, gemini-3.1-flash-lite)"
                   className="w-full h-9 px-3 rounded-xl bg-[#fffdf7] border border-[#1d1b2e]/40 text-xs text-[#1d1b2e]"
                 />
               </div>

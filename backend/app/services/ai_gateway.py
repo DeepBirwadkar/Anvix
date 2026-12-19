@@ -238,7 +238,7 @@ XAI_DEFAULT_MODEL    = os.getenv("XAI_MODEL", "grok-beta")
 GROQ_DEFAULT_MODEL   = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
 OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
-GEMINI_DEFAULT_MODEL = os.getenv("GEMINI_MODEL", getattr(settings, "gemini_model", "") or "gemini-2.5-flash")
+GEMINI_DEFAULT_MODEL = os.getenv("GEMINI_MODEL", getattr(settings, "gemini_model", "") or "gemini-3.5-flash-lite")
 
 
 def get_groq_model() -> str:

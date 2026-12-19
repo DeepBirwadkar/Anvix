@@ -41,7 +41,7 @@ def test_gemini_independent_and_token_usage(monkeypatch):
         return {
             "content": "Gemini detailed explanation.",
             "provider": "gemini",
-            "model": model or "gemini-2.5-flash",
+            "model": model or "gemini-3.5-flash-lite",
             "input_tokens": 120,
             "output_tokens": 85,
         }
@@ -55,7 +55,7 @@ def test_gemini_independent_and_token_usage(monkeypatch):
         user_id="user-1",
     )
     assert res["provider"] == "gemini"
-    assert res["model"] == "gemini-2.5-flash"
+    assert res["model"] == "gemini-3.5-flash-lite"
     assert res["fallback_used"] is False
     assert res["input_tokens"] == 120
     assert res["output_tokens"] == 85
@@ -321,7 +321,7 @@ def test_large_document_endpoint_ai_meta_and_ai_status_security(monkeypatch):
         lambda **kw: {
             "content": "# Summary: Large OS Text\n\n## 1. Overview\nCovers virtual memory and paging.",
             "provider": "gemini",
-            "model": "gemini-2.5-flash",
+            "model": "gemini-3.5-flash-lite",
             "input_tokens": 1800,
             "output_tokens": 350,
         },
@@ -337,7 +337,7 @@ def test_large_document_endpoint_ai_meta_and_ai_status_security(monkeypatch):
     assert sum_res.status_code == 200
     body = sum_res.json()
     assert body["ai_meta"]["provider"] == "gemini"
-    assert body["ai_meta"]["model"] == "gemini-2.5-flash"
+    assert body["ai_meta"]["model"] == "gemini-3.5-flash-lite"
     assert body["ai_meta"]["input_tokens"] == 1800
 
     # AI status endpoint exposes router telemetry & never leaks raw secrets
@@ -348,4 +348,106 @@ def test_large_document_endpoint_ai_meta_and_ai_status_security(monkeypatch):
     assert "gsk_Secret" not in status_txt
     s_json = status_res.json()
     assert s_json["primary_provider"] in ("gemini", "groq")
-    assert "quota" in s_json and "providers" in s_json["quota"]
+    assert s_json["recommended_models"]["gemini_primary"] == "gemini-3.5-flash-lite"
+    assert s_json["recommended_models"]["gemini_secondary"] == "gemini-3.1-flash-lite"
+    assert "quota" in s_json and "providers" in s_json["quota"] and "models" in s_json["quota"]
+
+
+def test_gemini_model_failover_gemma_tpm_guard_and_zero_quota_exclusion(monkeypatch):
+    from app.services.ai.config import (
+        GEMINI_EXCLUDED_ZERO_QUOTA_MODELS,
+        GEMINI_VERIFIED_MODELS,
+        SUPPLIED_ACCOUNT_QUOTA_PROFILES,
+        resolve_task_policy,
+    )
+
+    # 1. Zero-quota 0/0 models must never be configured as free-tier options
+    for excluded in ("gemini-3.1-pro", "gemini-3-flash", "gemini-2.0-flash", "gemini-4-neon", "gemini-4-carbon"):
+        assert excluded in GEMINI_EXCLUDED_ZERO_QUOTA_MODELS
+        assert excluded not in GEMINI_VERIFIED_MODELS
+
+    assert SUPPLIED_ACCOUNT_QUOTA_PROFILES["gemini-3.5-flash-lite"]["rpd"] == 500
+    assert SUPPLIED_ACCOUNT_QUOTA_PROFILES["gemini-3.1-flash-lite"]["rpm"] == 15
+    assert SUPPLIED_ACCOUNT_QUOTA_PROFILES["gemma-4-26b-a4b-it"]["tpm"] == 16000
+
+    # Task routing matches allocation table
+    assert resolve_task_policy("important_questions")[0] == "gemini"
+    assert resolve_task_policy("detailed_study_notes")[0] == "gemini"
+    assert resolve_task_policy("translation")[0] == "gemini"
+    assert resolve_task_policy("fast_qa")[0] == "groq"
+    assert resolve_task_policy("flashcards")[0] == "groq"
+
+    # 2. When gemini-3.5-flash-lite hits daily 429 quota, fail over to gemini-3.1-flash-lite
+    #    and cool down gemini-3.5-flash-lite so next call doesn't re-hit it.
+    called_models = []
+
+    class _MockGemResp:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+            self.headers = {}
+            self.text = str(body)
+
+        def json(self):
+            return self._body
+
+    class _MockGemClient:
+        def __init__(self, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, params=None, headers=None, json=None):
+            mdl = url.split("/models/")[1].split(":generateContent")[0]
+            called_models.append(mdl)
+            if mdl == "gemini-3.5-flash-lite":
+                return _MockGemResp(429, {"error": {"message": "Exceeded your current quota per day"}})
+            return _MockGemResp(
+                200,
+                {
+                    "candidates": [{"content": {"parts": [{"text": "Served by secondary 3.1 Flash Lite"}]}}],
+                    "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 12},
+                },
+            )
+
+    monkeypatch.setattr(gemini_provider.httpx, "Client", _MockGemClient)
+    r1 = gemini_provider.call_chat(
+        api_key="gem-key",
+        messages=[{"role": "user", "content": "Hello"}],
+        model="gemini-3.5-flash-lite",
+    )
+    assert r1["model"] == "gemini-3.1-flash-lite"
+    assert called_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
+    # Second call skips cooled-down gemini-3.5-flash-lite directly!
+    called_models.clear()
+    r2 = gemini_provider.call_chat(
+        api_key="gem-key",
+        messages=[{"role": "user", "content": "Hello again"}],
+        model="gemini-3.5-flash-lite",
+    )
+    assert r2["model"] == "gemini-3.1-flash-lite"
+    assert called_models == ["gemini-3.1-flash-lite"]
+
+    # 3. Large >12K-token prompt skips gemma-4-26b-a4b-it (16K TPM guard) if primary+secondary unavailable
+    usage.reset_usage_state()
+    attempted_large = []
+
+    class _AllUnavailableClient(_MockGemClient):
+        def post(self, url, params=None, headers=None, json=None):
+            mdl = url.split("/models/")[1].split(":generateContent")[0]
+            attempted_large.append(mdl)
+            return _MockGemResp(503, {"error": {"message": "Model overloaded"}})
+
+    monkeypatch.setattr(gemini_provider.httpx, "Client", _AllUnavailableClient)
+    with pytest.raises(AIProviderError):
+        gemini_provider.call_chat(
+            api_key="gem-key",
+            messages=[{"role": "user", "content": "X" * 60000}],
+            model="gemini-3.5-flash-lite",
+        )
+    assert "gemma-4-26b-a4b-it" not in attempted_large

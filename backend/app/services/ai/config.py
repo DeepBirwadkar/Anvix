@@ -1,6 +1,6 @@
 """
-Centralized AI Configuration & Task-Based Routing Policy for Anvix.
-All provider defaults, verified model lists, timeouts, retry caps, and task mappings
+Centralized AI Configuration, Supplied Account Quota Reference & Task-Based Routing Policy for Anvix.
+All provider defaults, verified model IDs, timeouts, retry caps, and task mappings
 live here and can be overridden via environment variables without code changes.
 """
 import json
@@ -15,31 +15,101 @@ GROQ_VERIFIED_MODELS: List[str] = [
     "qwen/qwen3.8-27b",
 ]
 
-# Official Google Gemini API models
+# Verified active free-tier Gemini API model identifiers (queried live against generativelanguage.googleapis.com/v1beta/models)
+# Note: 0/0 dashboard quota models (gemini-3.1-pro*, gemini-3-flash*, gemini-2.0-flash*, gemini-4-neon*, gemini-4-carbon*)
+# are intentionally excluded so Anvix never routes to unavailable or unexpected paid endpoints.
 GEMINI_VERIFIED_MODELS: List[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemma-4-26b-a4b-it",
 ]
 
-# Task-based routing defaults:
-#   Gemini primary -> complex docs, detailed study notes, long summaries, translation, deep concepts
-#   Groq primary   -> fast Q&A, short summaries, quick revision, important questions, flashcards, evaluation
+# Models explicitly blocked from automatic free-tier routing (displayed 0/0 quota in account dashboard)
+GEMINI_EXCLUDED_ZERO_QUOTA_MODELS: List[str] = [
+    "gemini-3.1-pro",
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash",
+    "gemini-2.0-flash",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+]
+
+# Supplied Google AI Studio & observed Groq account quota references (initial per-account reference only;
+# never treat as permanent universal provider limits — verify dynamically via provider console / headers).
+SUPPLIED_ACCOUNT_QUOTA_PROFILES: Dict[str, Dict[str, Any]] = {
+    "gemini-3.5-flash-lite": {
+        "provider": "gemini",
+        "rpm": 15,
+        "tpm": 250000,
+        "rpd": 500,
+        "role": "preferred",
+        "source": "supplied_ai_studio_dashboard",
+    },
+    "gemini-3.1-flash-lite": {
+        "provider": "gemini",
+        "rpm": 15,
+        "tpm": 250000,
+        "rpd": 500,
+        "role": "secondary",
+        "source": "supplied_ai_studio_dashboard",
+    },
+    "gemma-4-26b-a4b-it": {
+        "provider": "gemini",
+        "rpm": 30,
+        "tpm": 16000,
+        "rpd": 14400,
+        "role": "high_rpd_small_prompt",
+        "source": "supplied_ai_studio_dashboard",
+    },
+    "gemma-4-31b-it": {
+        "provider": "gemini",
+        "rpm": 30,
+        "tpm": 16000,
+        "rpd": 14400,
+        "role": "additional_gemma",
+        "source": "supplied_ai_studio_dashboard",
+    },
+    "openai/gpt-oss-20b": {
+        "provider": "groq",
+        "tpm": 8000,
+        "rpd_window": 100,
+        "role": "fast_fallback",
+        "source": "observed_groq_rate_headers",
+    },
+    "openai/gpt-oss-120b": {
+        "provider": "groq",
+        "tpm": 8000,
+        "rpd_window": 100,
+        "role": "capable_fallback",
+        "source": "observed_groq_rate_headers",
+    },
+    "qwen/qwen3.8-27b": {
+        "provider": "groq",
+        "tpm": 8000,
+        "rpd_window": 100,
+        "role": "secondary_groq",
+        "source": "observed_groq_rate_headers",
+    },
+}
+
+# Configurable task-based routing defaults:
+#   Gemini (250K TPM, 500 RPD) -> study notes, summaries, translations, important questions, complex docs, URL/OCR
+#   Groq   (8K TPM fast LPU)   -> fast Q&A, flashcards, quick revision, answer evaluation
 DEFAULT_TASK_ROUTING: Dict[str, Dict[str, Any]] = {
     "complex_document_analysis": {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
     "detailed_study_notes":      {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
     "long_summary":              {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
+    "short_summary":             {"primary": "gemini", "fallback": "groq", "tier": "fast",    "cacheable": True},
     "translation":               {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
     "concept_explanation":       {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
+    "important_questions":       {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
     "youtube_url":               {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
     "ocr_vision":                {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": False},
     "fast_qa":                   {"primary": "groq",   "fallback": "gemini", "tier": "fast",    "cacheable": False},
-    "short_summary":             {"primary": "groq",   "fallback": "gemini", "tier": "fast",    "cacheable": True},
-    "quick_revision":            {"primary": "groq",   "fallback": "gemini", "tier": "fast",    "cacheable": True},
-    "important_questions":       {"primary": "groq",   "fallback": "gemini", "tier": "capable", "cacheable": True},
     "flashcards":                {"primary": "groq",   "fallback": "gemini", "tier": "fast",    "cacheable": True},
+    "quick_revision":            {"primary": "groq",   "fallback": "gemini", "tier": "fast",    "cacheable": True},
     "evaluation":                {"primary": "groq",   "fallback": "gemini", "tier": "fast",    "cacheable": False},
-    "whiteboard":                {"primary": "groq",   "fallback": "gemini", "tier": "capable", "cacheable": True},
+    "whiteboard":                {"primary": "gemini", "fallback": "groq", "tier": "capable", "cacheable": True},
     "general_chat":              {"primary": "",       "fallback": "",       "tier": "fast",    "cacheable": False},
 }
 
@@ -56,9 +126,16 @@ def get_fallback_provider() -> str:
 
 def get_default_gemini_model(tier: str = "capable") -> str:
     env_model = (os.getenv("GEMINI_MODEL") or getattr(settings, "gemini_model", "") or "").strip()
-    if env_model:
+    if env_model and env_model not in GEMINI_EXCLUDED_ZERO_QUOTA_MODELS:
         return env_model
-    return "gemini-2.5-flash" if tier == "capable" else "gemini-2.5-flash-lite"
+    return "gemini-3.5-flash-lite"
+
+
+def get_secondary_gemini_model() -> str:
+    env_sec = (os.getenv("GEMINI_SECONDARY_MODEL") or "").strip()
+    if env_sec and env_sec not in GEMINI_EXCLUDED_ZERO_QUOTA_MODELS:
+        return env_sec
+    return "gemini-3.1-flash-lite"
 
 
 def get_default_groq_model(tier: str = "capable") -> str:

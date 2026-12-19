@@ -90,21 +90,41 @@ def list_providers():
 
 
 @router.get("/ai-status")
-def get_ai_router_status():
+def get_ai_router_status(verify: bool = False):
     """
     Returns live Dual-AI Router status, primary/fallback defaults, task routing rules,
-    and per-provider RPM/TPM/daily quota telemetry (never exposes API keys).
+    per-provider and per-model RPM/TPM/daily quota telemetry, and optional live Gemini model verification
+    (never exposes API keys).
     """
-    from app.services.ai.config import get_primary_provider, get_fallback_provider, get_task_routing_table
+    from app.services.ai.config import (
+        SUPPLIED_ACCOUNT_QUOTA_PROFILES,
+        get_default_gemini_model,
+        get_default_groq_model,
+        get_fallback_provider,
+        get_primary_provider,
+        get_secondary_gemini_model,
+        get_task_routing_table,
+    )
+    from app.services.ai.providers.gemini import verify_available_models
     from app.services.ai.usage import get_quota_snapshot
 
-    return {
+    out = {
         "primary_provider": get_primary_provider(),
         "fallback_provider": get_fallback_provider(),
+        "recommended_models": {
+            "gemini_primary": get_default_gemini_model(),
+            "gemini_secondary": get_secondary_gemini_model(),
+            "groq_capable": get_default_groq_model("capable"),
+            "groq_fast": get_default_groq_model("fast"),
+        },
         "providers": ai_gateway.get_configured_providers(),
         "task_routing": get_task_routing_table(),
+        "supplied_quota_profiles": SUPPLIED_ACCOUNT_QUOTA_PROFILES,
         "quota": get_quota_snapshot(),
     }
+    if verify:
+        out["gemini_model_verification"] = verify_available_models(ai_gateway.get_gemini_key())
+    return out
 
 
 def _restore_session_from_supabase(session_id: Optional[str], target_id: str) -> Optional[Dict[str, Any]]:

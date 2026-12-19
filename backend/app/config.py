@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     ai_primary_provider: str = "gemini"
     ai_fallback_provider: str = "groq"
     vite_groq_api_key: str = ""
