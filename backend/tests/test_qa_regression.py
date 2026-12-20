@@ -221,7 +221,62 @@ def test_billing_dev_endpoints_production_guard(monkeypatch):
     assert toggle_res.status_code == 403
 
 
-def test_whiteboard_teach_and_ocr_review():
+def test_whiteboard_teach_and_ocr_review(monkeypatch):
+    from app.services import ai_gateway
+
+    def fake_teach_ai(messages, **kwargs):
+        user_msg = messages[-1]["content"].lower()
+        if "cpu" in user_msg:
+            payload = {
+                "detected_topic": "CPU Architecture",
+                "title": "CPU Architecture Block Diagram",
+                "diagram_type": "architecture",
+                "spoken_explanation": "The CPU coordinates registers, ALU, and Control Unit.",
+                "steps": [
+                    {"step_number": 1, "title": "Fetch", "explanation": "Control Unit fetches instructions."},
+                    {"step_number": 2, "title": "Execute", "explanation": "ALU executes arithmetic logic."},
+                ],
+                "groups": [],
+                "nodes": [
+                    {"id": "cu", "type": "box", "label": "Control Unit", "x": 80, "y": 140, "width": 175, "height": 68, "color": "#7B5CF0"},
+                    {"id": "alu", "type": "box", "label": "ALU (Arithmetic Logic Unit)", "x": 360, "y": 140, "width": 200, "height": 68, "color": "#ffc53d"},
+                    {"id": "reg", "type": "box", "label": "Registers", "x": 660, "y": 140, "width": 160, "height": 68, "color": "#2fb27a"},
+                ],
+                "edges": [
+                    {"id": "e1", "source": "cu", "target": "alu", "label": "control"},
+                    {"id": "e2", "source": "alu", "target": "reg", "label": "store"},
+                ],
+            }
+        else:
+            payload = {
+                "detected_topic": "Quadratic Parabola",
+                "title": "Quadratic Parabola Graph",
+                "diagram_type": "technical",
+                "spoken_explanation": "Vertex at (2, -1) opens upward with roots at x=1 and x=3.",
+                "steps": [
+                    {"step_number": 1, "title": "Vertex", "formula": "x = -b / 2a = 2", "explanation": "Find symmetry axis."},
+                ],
+                "groups": [],
+                "nodes": [
+                    {"id": "eq", "type": "pill", "label": "y = x^2 - 4x + 3", "x": 80, "y": 140, "width": 180, "height": 60, "color": "#7B5CF0"},
+                    {"id": "vtx", "type": "box", "label": "Vertex (2, -1)", "x": 360, "y": 140, "width": 175, "height": 68, "color": "#ffc53d"},
+                    {"id": "roots", "type": "box", "label": "Roots x = 1, 3", "x": 620, "y": 140, "width": 175, "height": 68, "color": "#2fb27a"},
+                ],
+                "edges": [
+                    {"id": "e1", "source": "eq", "target": "vtx", "label": "complete square"},
+                    {"id": "e2", "source": "vtx", "target": "roots", "label": "solve y=0"},
+                ],
+            }
+        return {
+            "content": json.dumps(payload),
+            "provider": "gemini",
+            "model": "gemini-3.5-flash-lite",
+            "fallback_used": False,
+            "cached": False,
+        }
+
+    monkeypatch.setattr(ai_gateway, "chat_completion_with_meta", fake_teach_ai)
+
     h = auth_headers("wb-teach-student")
     teach_res = client.post(
         "/api/whiteboard/teach",
@@ -233,6 +288,7 @@ def test_whiteboard_teach_and_ocr_review():
     assert body["success"] is True
     lesson = body["lesson"]
     assert len(lesson["steps"]) >= 1
+    assert len(lesson["nodes"]) >= 3
     assert len(lesson["draw_commands"]) >= 3
 
     review_res = client.post(

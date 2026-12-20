@@ -2,6 +2,11 @@
 
 import React, { useRef, useState, useEffect, useCallback } from "react";
 import {
+  MousePointer2,
+  Hand,
+  ZoomIn,
+  ZoomOut,
+  Focus,
   Pen,
   Highlighter,
   Minus,
@@ -38,6 +43,29 @@ import { Button, IconButton } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 import { useAuth } from "@/context/AuthContext";
 import { api } from "@/lib/api";
+import {
+  BoardElement,
+  DepthMode,
+  GridMode,
+  ReviewMode,
+  TemplateType,
+  ToolType,
+  ViewportState,
+  VisualLesson,
+  computeConnectorAnchors,
+  computeFitViewport,
+  diagramLessonToElements,
+  getElementBounds,
+} from "./diagramTypes";
+import {
+  buildTemplateElements,
+  drawScene,
+  exportSceneToPngDataUrl,
+  hitTestElement,
+  hitTestResizeHandle,
+  screenToWorld,
+  worldToScreen,
+} from "./canvasRenderer";
 
 const COLORS = [
   { name: "Deep Midnight Ink", value: "#1d1b2e" },
@@ -48,54 +76,13 @@ const COLORS = [
   { name: "Sky Blue", value: "#38bdf8" },
 ];
 
-type ToolType =
-  | "pen"
-  | "highlighter"
-  | "line"
-  | "rect"
-  | "circle"
-  | "arrow"
-  | "text"
-  | "doubt"
-  | "eraser";
-type GridMode = "none" | "dots" | "grid";
-type ReviewMode = "hint" | "check" | "explain" | "ocr";
-type DepthMode = "new" | "normal" | "revision";
-type TemplateType = "blank" | "axes" | "flowchart" | "derivative";
-
-interface DrawCommand {
-  type: "text" | "rect" | "circle" | "line" | "arrow" | "curve";
-  x?: number;
-  y?: number;
-  x1?: number;
-  y1?: number;
-  x2?: number;
-  y2?: number;
-  w?: number;
-  h?: number;
-  cx?: number;
-  cy?: number;
-  r?: number;
-  text?: string;
-  align?: "left" | "center" | "right";
-  color?: string;
-  points?: number[][];
-}
-
-interface LessonStep {
-  step_number: number;
-  title: string;
-  formula?: string;
-  explanation: string;
-}
-
-interface VisualLesson {
-  detected_topic?: string;
-  title?: string;
-  spoken_explanation?: string;
-  steps?: LessonStep[];
-  draw_commands?: DrawCommand[];
-}
+const EXAMPLE_PROMPTS = [
+  "Create an AI model system diagram",
+  "Explain how machine learning works using a flowchart",
+  "Create a mind map of operating systems",
+  "Draw a website architecture diagram",
+  "Create a database management system diagram",
+];
 
 interface AIReviewResult {
   detected_topic?: string;
@@ -117,351 +104,366 @@ interface SavedSession {
   id: string;
   title: string;
   topic?: string;
-  thumbnail_url?: string;
   created_at: string;
+}
+
+interface AIMeta {
+  provider?: string;
+  model?: string;
+  cached?: boolean;
+  fallback_used?: boolean;
+}
+
+type DragInteraction =
+  | { kind: "none" }
+  | { kind: "pan"; startClientX: number; startClientY: number; origPanX: number; origPanY: number }
+  | {
+      kind: "move";
+      elementId: string;
+      startWorldX: number;
+      startWorldY: number;
+      snapshot: BoardElement[];
+      latestElements?: BoardElement[];
+      moved: boolean;
+    }
+  | {
+      kind: "resize";
+      elementId: string;
+      origX: number;
+      origY: number;
+      origW: number;
+      origH: number;
+      startWorldX: number;
+      startWorldY: number;
+      latestElements?: BoardElement[];
+      resized: boolean;
+    }
+  | { kind: "erase"; erasedAny: boolean; latestElements?: BoardElement[] }
+  | { kind: "draw"; startWorldX: number; startWorldY: number }
+  | { kind: "doubt"; startWorldX: number; startWorldY: number };
+
+interface TextEditorState {
+  mode: "new" | "edit";
+  elementId?: string;
+  worldX: number;
+  worldY: number;
+  screenX: number;
+  screenY: number;
+  value: string;
+}
+
+function getClientPoint(
+  e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
+): { clientX: number; clientY: number } | null {
+  if ("touches" in e) {
+    const t = e.touches[0] || e.changedTouches[0];
+    if (!t) return null;
+    return { clientX: t.clientX, clientY: t.clientY };
+  }
+  return { clientX: e.clientX, clientY: e.clientY };
+}
+
+function syncConnectedEdges(list: BoardElement[], changedShapeId: string): BoardElement[] {
+  const shape = list.find((el) => el.id === changedShapeId && el.kind === "shape");
+  if (!shape || shape.kind !== "shape") return list;
+
+  return list.map((el) => {
+    if (el.kind !== "connector") return el;
+    if (el.sourceId !== changedShapeId && el.targetId !== changedShapeId) return el;
+    const src =
+      el.sourceId === changedShapeId
+        ? shape
+        : list.find((item) => item.id === el.sourceId && item.kind === "shape");
+    const dst =
+      el.targetId === changedShapeId
+        ? shape
+        : list.find((item) => item.id === el.targetId && item.kind === "shape");
+    if (!src || src.kind !== "shape" || !dst || dst.kind !== "shape") return el;
+    const anchors = computeConnectorAnchors(src, dst);
+    return { ...el, ...anchors };
+  });
 }
 
 export default function Whiteboard() {
   const { user } = useAuth();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const strokeSnapshotRef = useRef<ImageData | null>(null);
-  const startPointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const endPointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const hasInitializedRef = useRef(false);
-  const lastActivityRef = useRef<number>(Date.now());
-  const strokeCountSinceReviewRef = useRef<number>(0);
+  const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
+  const interactionRef = useRef<DragInteraction>({ kind: "none" });
+  const spaceHeldRef = useRef(false);
 
-  // Drawing state
-  const [isDrawing, setIsDrawing] = useState(false);
-  const [tool, setTool] = useState<ToolType>("pen");
-  const [color, setColor] = useState("#1d1b2e");
+  // Vector Board State
+  const [elements, setElements] = useState<BoardElement[]>([]);
+  const [history, setHistory] = useState<BoardElement[][]>([[]]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const [viewport, setViewport] = useState<ViewportState>({ panX: 0, panY: 0, zoom: 1 });
+  const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 460 });
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draftElement, setDraftElement] = useState<BoardElement | null>(null);
+  const [doubtBox, setDoubtBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [legacyBgImage, setLegacyBgImage] = useState<HTMLImageElement | null>(null);
+
+  // Tool & Style State
+  const [tool, setTool] = useState<ToolType>("select");
+  const [color, setColor] = useState(COLORS[0].value);
   const [lineWidth, setLineWidth] = useState(3);
   const [gridMode, setGridMode] = useState<GridMode>("dots");
-  const [history, setHistory] = useState<ImageData[]>([]);
-  const [historyIndex, setHistoryIndex] = useState(-1);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [isSpacePan, setIsSpacePan] = useState(false);
+
+  // Inline Text Input (new or edit node label)
+  const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
+
+  // Pedagogical / Voice State
+  const [depthMode, setDepthMode] = useState<DepthMode>("normal");
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [stuckNudge, setStuckNudge] = useState(false);
+  const editCountSinceReviewRef = useRef(0);
+  const lastActivityRef = useRef(0);
 
-  // Floating Text Tool state
-  const [textInputPos, setTextInputPos] = useState<{ x: number; y: number } | null>(null);
-  const [textValue, setTextValue] = useState("");
-
-  // Visual AI Board Lesson & Narration state (ChatTutor + HeyTutor synthesis)
+  // AI Teach on Board State
   const [teachPrompt, setTeachPrompt] = useState("");
   const [teachLoading, setTeachLoading] = useState(false);
+  const [teachStage, setTeachStage] = useState<"idle" | "understanding" | "creating">("idle");
+  const [teachError, setTeachError] = useState<string | null>(null);
+  const [teachSuccessMeta, setTeachSuccessMeta] = useState<{
+    nodes: number;
+    edges: number;
+    provider?: string;
+    model?: string;
+    cached?: boolean;
+  } | null>(null);
+  const [pendingOverwritePrompt, setPendingOverwritePrompt] = useState<string | null>(null);
   const [activeLesson, setActiveLesson] = useState<VisualLesson | null>(null);
-  const [voiceEnabled, setVoiceEnabled] = useState(false);
-  const [depthMode, setDepthMode] = useState<DepthMode>("normal");
 
-  // AI Tutor Review & Doubt Region state (Agathon + ai-math-tutor synthesis)
+  // AI Socratic Review Drawer State
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [reviewMode, setReviewMode] = useState<ReviewMode>("hint");
-  const [userPrompt, setUserPrompt] = useState("");
   const [reviewLoading, setReviewLoading] = useState(false);
+  const [userPrompt, setUserPrompt] = useState("");
   const [reviewResult, setReviewResult] = useState<AIReviewResult | null>(null);
   const [reviewThread, setReviewThread] = useState<ReviewTurn[]>([]);
   const [reviewError, setReviewError] = useState<string | null>(null);
-  const [memorySavedMsg, setMemorySavedMsg] = useState<string | null>(null);
 
-  // Saved Sessions state
-  const [showSavedModal, setShowSavedModal] = useState(false);
-  const [savedSessions, setSavedSessions] = useState<SavedSession[]>([]);
+  // Persistence State
   const [saveTitle, setSaveTitle] = useState("");
   const [savingLoading, setSavingLoading] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
+  const [memorySavedMsg, setMemorySavedMsg] = useState<string | null>(null);
+  const [showSavedModal, setShowSavedModal] = useState(false);
+  const [savedSessions, setSavedSessions] = useState<SavedSession[]>([]);
 
   const speakNarration = useCallback(
     (text?: string) => {
-      if (!voiceEnabled || !text || typeof window === "undefined" || !("speechSynthesis" in window)) {
-        return;
-      }
-      try {
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
-        utter.rate = 1.02;
-        window.speechSynthesis.speak(utter);
-      } catch {}
+      if (!voiceEnabled || !text || typeof window === "undefined") return;
+      if (!("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.rate = 1.0;
+      window.speechSynthesis.speak(utter);
     },
     [voiceEnabled]
   );
 
-  // Idle / stuck detection nudge (Agathon-style non-blocking check)
+  // Push new committed element snapshot into undo history
+  const commitElements = useCallback(
+    (next: BoardElement[]) => {
+      setElements(next);
+      setHistory((prev) => {
+        const sliced = prev.slice(0, historyIndex + 1);
+        const updated = [...sliced, next];
+        if (updated.length > 35) updated.shift();
+        setHistoryIndex(updated.length - 1);
+        return updated;
+      });
+      editCountSinceReviewRef.current += 1;
+      lastActivityRef.current = Date.now();
+    },
+    [historyIndex]
+  );
+
+  const fitToElements = useCallback(
+    (targetElements: BoardElement[] = elements) => {
+      if (targetElements.length === 0) {
+        setViewport({ panX: 0, panY: 0, zoom: 1 });
+        return;
+      }
+      const w = canvasSize.w || 960;
+      const h = canvasSize.h || 460;
+      setViewport(computeFitViewport(targetElements, w, h, 36));
+    },
+    [canvasSize.h, canvasSize.w, elements]
+  );
+
+  const adjustZoom = useCallback(
+    (delta: number) => {
+      setViewport((prev) => {
+        const nextZoom = Math.max(0.35, Math.min(2.5, Number((prev.zoom + delta).toFixed(2))));
+        const cx = canvasSize.w / 2;
+        const cy = canvasSize.h / 2;
+        const worldCenterX = (cx - prev.panX) / prev.zoom;
+        const worldCenterY = (cy - prev.panY) / prev.zoom;
+        return {
+          zoom: nextZoom,
+          panX: cx - worldCenterX * nextZoom,
+          panY: cy - worldCenterY * nextZoom,
+        };
+      });
+    },
+    [canvasSize.h, canvasSize.w]
+  );
+
+  // Sync canvas dimensions on resize/expand
+  useEffect(() => {
+    const syncSize = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const w = Math.round(rect.width);
+        const h = Math.round(rect.height);
+        const dpr = Math.min(window.devicePixelRatio || 2, 2);
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+        setCanvasSize({ w, h });
+      }
+    };
+
+    syncSize();
+    window.addEventListener("resize", syncSize);
+    return () => window.removeEventListener("resize", syncSize);
+  }, [isExpanded]);
+
+  // Render scene cleanly whenever elements, viewport, grid, selection, or draft change
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const dpr = canvasSize.w > 0 ? canvas.width / canvasSize.w : 2;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawScene(ctx, canvasSize.w, canvasSize.h, gridMode, elements, viewport, {
+      selectedId,
+      draftElement,
+      doubtBox,
+      legacyBgImage,
+    });
+  }, [canvasSize, doubtBox, draftElement, elements, gridMode, legacyBgImage, selectedId, viewport]);
+
+  const handleUndo = useCallback(() => {
+    if (historyIndex <= 0) return;
+    const nextIdx = historyIndex - 1;
+    setHistoryIndex(nextIdx);
+    setElements(history[nextIdx] || []);
+    setSelectedId(null);
+  }, [history, historyIndex]);
+
+  const handleRedo = useCallback(() => {
+    if (historyIndex >= history.length - 1) return;
+    const nextIdx = historyIndex + 1;
+    setHistoryIndex(nextIdx);
+    setElements(history[nextIdx] || []);
+    setSelectedId(null);
+  }, [history, historyIndex]);
+
+  const deleteSelectedElement = useCallback(() => {
+    if (!selectedId) return;
+    const filtered = elements.filter(
+      (el) =>
+        el.id !== selectedId &&
+        !(el.kind === "connector" && (el.sourceId === selectedId || el.targetId === selectedId))
+    );
+    setSelectedId(null);
+    commitElements(filtered);
+  }, [commitElements, elements, selectedId]);
+
+  // Keyboard shortcuts (Ctrl+Z, Ctrl+Y, Delete, Space Pan, Escape)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+
+      if (e.code === "Space" && !inInput) {
+        e.preventDefault();
+        spaceHeldRef.current = true;
+        setIsSpacePan(true);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        setTextEditor(null);
+        setSelectedId(null);
+        return;
+      }
+
+      if ((e.key === "Delete" || e.key === "Backspace") && !inInput && selectedId) {
+        e.preventDefault();
+        deleteSelectedElement();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !inInput) {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y" && !inInput) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        spaceHeldRef.current = false;
+        setIsSpacePan(false);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [deleteSelectedElement, handleRedo, handleUndo, selectedId]);
+
+  // Idle / stuck help nudge (Agathon-style Socratic support)
   useEffect(() => {
     const timer = setInterval(() => {
       if (
-        strokeCountSinceReviewRef.current >= 2 &&
-        Date.now() - lastActivityRef.current > 25000 &&
-        !showReviewModal &&
+        editCountSinceReviewRef.current >= 2 &&
+        lastActivityRef.current > 0 &&
+        Date.now() - lastActivityRef.current > 35000 &&
         !reviewLoading &&
+        !showReviewModal &&
         !teachLoading
       ) {
         setStuckNudge(true);
       }
     }, 5000);
     return () => clearInterval(timer);
-  }, [showReviewModal, reviewLoading, teachLoading]);
+  }, [reviewLoading, showReviewModal, teachLoading]);
 
-  useEffect(() => {
-    return () => {
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
-    };
-  }, []);
-
-  // Helper to draw background grid pattern
-  const renderBackground = useCallback(
-    (ctx: CanvasRenderingContext2D, width: number, height: number, mode: GridMode) => {
-      ctx.fillStyle = "#fffdf7";
-      ctx.fillRect(0, 0, width, height);
-
-      if (mode === "dots") {
-        ctx.fillStyle = "rgba(29, 27, 46, 0.16)";
-        const gap = 20;
-        for (let x = gap; x < width; x += gap) {
-          for (let y = gap; y < height; y += gap) {
-            ctx.beginPath();
-            ctx.arc(x, y, 1.2, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      } else if (mode === "grid") {
-        ctx.strokeStyle = "rgba(29, 27, 46, 0.12)";
-        ctx.lineWidth = 1;
-        const gap = 24;
-        for (let x = 0; x < width; x += gap) {
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, height);
-          ctx.stroke();
-        }
-        for (let y = 0; y < height; y += gap) {
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          ctx.lineTo(width, y);
-          ctx.stroke();
-        }
-      }
-    },
-    []
-  );
-
-  // Initialize or resize Canvas while preserving existing strokes
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    let snapshotCanvas: HTMLCanvasElement | null = null;
-    if (hasInitializedRef.current && canvas.width > 0 && canvas.height > 0) {
-      snapshotCanvas = document.createElement("canvas");
-      snapshotCanvas.width = canvas.width;
-      snapshotCanvas.height = canvas.height;
-      const snapCtx = snapshotCanvas.getContext("2d");
-      snapCtx?.drawImage(canvas, 0, 0);
-    }
-
-    const rect = canvas.getBoundingClientRect();
-    const dpr = 2;
-    canvas.width = (rect.width || 720) * dpr;
-    canvas.height = (isExpanded ? 540 : 420) * dpr;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.scale(dpr, dpr);
-
-    const displayW = canvas.width / dpr;
-    const displayH = canvas.height / dpr;
-    renderBackground(ctx, displayW, displayH, gridMode);
-
-    if (snapshotCanvas) {
-      ctx.drawImage(snapshotCanvas, 0, 0, displayW, displayH);
-      const updated = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      setHistory((prev) => (prev.length > 0 ? [...prev.slice(-29), updated] : [updated]));
-      setHistoryIndex((prev) => (prev >= 0 ? Math.min(prev + 1, 29) : 0));
-    } else {
-      const blank = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      setHistory([blank]);
-      setHistoryIndex(0);
-      hasInitializedRef.current = true;
-    }
-  }, [isExpanded, gridMode, renderBackground]);
-
-  const saveState = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    setHistory((prev) => {
-      const next = [...prev.slice(0, historyIndex + 1), data].slice(-30);
-      setHistoryIndex(next.length - 1);
-      return next;
-    });
-  }, [historyIndex]);
-
-  const handleUndo = useCallback(() => {
-    if (historyIndex <= 0) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const newIdx = historyIndex - 1;
-    ctx.putImageData(history[newIdx], 0, 0);
-    setHistoryIndex(newIdx);
-  }, [history, historyIndex]);
-
-  const handleRedo = useCallback(() => {
-    if (historyIndex >= history.length - 1) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const newIdx = historyIndex + 1;
-    ctx.putImageData(history[newIdx], 0, 0);
-    setHistoryIndex(newIdx);
-  }, [history, historyIndex]);
-
-  // Keyboard shortcuts for Undo / Redo
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) {
-          handleRedo();
-        } else {
-          handleUndo();
-        }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        handleRedo();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleUndo, handleRedo]);
-
-  const getCoordinates = (
-    e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
-  ) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-
-    if ("touches" in e) {
-      const touch = e.touches[0] || e.changedTouches[0];
-      return {
-        x: touch.clientX - rect.left,
-        y: touch.clientY - rect.top,
-      };
-    }
-    return {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-    };
-  };
-
-  const drawShape = (
-    ctx: CanvasRenderingContext2D,
-    shapeTool: ToolType,
-    start: { x: number; y: number },
-    end: { x: number; y: number }
-  ) => {
-    ctx.save();
-    ctx.strokeStyle = shapeTool === "doubt" ? "#d97706" : color;
-    ctx.lineWidth = shapeTool === "doubt" ? 2.5 : lineWidth;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    if (shapeTool === "doubt") {
-      ctx.setLineDash([6, 4]);
-    }
-    ctx.beginPath();
-
-    if (shapeTool === "line") {
-      ctx.moveTo(start.x, start.y);
-      ctx.lineTo(end.x, end.y);
-      ctx.stroke();
-    } else if (shapeTool === "rect" || shapeTool === "doubt") {
-      ctx.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y);
-      if (shapeTool === "doubt") {
-        ctx.fillStyle = "rgba(255, 197, 61, 0.12)";
-        ctx.fillRect(start.x, start.y, end.x - start.x, end.y - start.y);
-      }
-    } else if (shapeTool === "circle") {
-      const rx = Math.abs(end.x - start.x) / 2;
-      const ry = Math.abs(end.y - start.y) / 2;
-      const cx = (start.x + end.x) / 2;
-      const cy = (start.y + end.y) / 2;
-      ctx.ellipse(cx, cy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2);
-      ctx.stroke();
-    } else if (shapeTool === "arrow") {
-      const headLen = Math.max(10, lineWidth * 3.5);
-      const angle = Math.atan2(end.y - start.y, end.x - start.x);
-      ctx.moveTo(start.x, start.y);
-      ctx.lineTo(end.x, end.y);
-      ctx.lineTo(
-        end.x - headLen * Math.cos(angle - Math.PI / 6),
-        end.y - headLen * Math.sin(angle - Math.PI / 6)
-      );
-      ctx.moveTo(end.x, end.y);
-      ctx.lineTo(
-        end.x - headLen * Math.cos(angle + Math.PI / 6),
-        end.y - headLen * Math.sin(angle + Math.PI / 6)
-      );
-      ctx.stroke();
-    }
-    ctx.restore();
-  };
-
-  const commitTextToCanvas = () => {
-    const canvas = canvasRef.current;
-    if (!canvas || !textInputPos || !textValue.trim()) {
-      setTextInputPos(null);
-      setTextValue("");
-      return;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.fillStyle = color;
-    const fontSize = Math.max(15, lineWidth * 4 + 8);
-    ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
-    ctx.textBaseline = "top";
-    ctx.fillText(textValue.trim(), textInputPos.x, textInputPos.y);
-    ctx.restore();
-
-    setTextInputPos(null);
-    setTextValue("");
-    lastActivityRef.current = Date.now();
-    strokeCountSinceReviewRef.current += 1;
-    setStuckNudge(false);
-    saveState();
-  };
-
-  // AI Review Handler (supports full board, OCR, or cropped Doubt Box region)
+  // AI Socratic Review / OCR Handler
   const handleAIReview = useCallback(
     async (
       modeOverride?: ReviewMode,
       opts?: { croppedBase64?: string; regionHint?: string }
     ) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-
       const activeMode = modeOverride || reviewMode;
-      const imageBase64 = canvas.toDataURL("image/png");
+      const imageBase64 = exportSceneToPngDataUrl(elements, legacyBgImage);
+      if (!imageBase64) return;
+
       setReviewLoading(true);
       setReviewError(null);
       setStuckNudge(false);
-      strokeCountSinceReviewRef.current = 0;
+      editCountSinceReviewRef.current = 0;
 
       try {
         const asked = userPrompt.trim() || undefined;
-        const res = await api.post<{ success: boolean; result: AIReviewResult; warning?: string }>(
+        const res = await api.post<{ success: boolean; result: AIReviewResult }>(
           "/api/whiteboard/review",
           {
             image_base64: imageBase64,
@@ -487,286 +489,150 @@ export default function Whiteboard() {
             },
           ]);
           setUserPrompt("");
-          speakNarration(
-            res.result.pedagogical_feedback || res.result.socratic_question
-          );
+          speakNarration(res.result.pedagogical_feedback || res.result.socratic_question);
         } else {
           throw new Error("No review feedback returned.");
         }
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : "Failed to analyze whiteboard.";
-        setReviewError(msg);
+        setReviewError(err instanceof Error ? err.message : "Failed to analyze whiteboard.");
       } finally {
         setReviewLoading(false);
       }
     },
-    [depthMode, reviewMode, speakNarration, user?.id, userPrompt]
+    [depthMode, elements, legacyBgImage, reviewMode, speakNarration, user?.id, userPrompt]
   );
 
-  const startDrawing = (
-    e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
-  ) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+  // Execute Teach on Board API call and render structured vector elements
+  const executeTeach = useCallback(
+    async (prompt: string, mergeMode: "replace" | "append") => {
+      const cleanPrompt = prompt.trim();
+      if (!cleanPrompt || teachLoading) return;
 
-    const coords = getCoordinates(e);
-    lastActivityRef.current = Date.now();
-    setStuckNudge(false);
+      setPendingOverwritePrompt(null);
+      setTeachLoading(true);
+      setTeachStage("understanding");
+      setTeachError(null);
+      setTeachSuccessMeta(null);
+      setStuckNudge(false);
 
-    if (tool === "text") {
-      setTextInputPos(coords);
-      setTextValue("");
-      return;
-    }
+      const stageTimer = setTimeout(() => {
+        setTeachStage("creating");
+      }, 850);
 
-    startPointRef.current = coords;
-    endPointRef.current = coords;
-
-    if (
-      tool === "line" ||
-      tool === "rect" ||
-      tool === "circle" ||
-      tool === "arrow" ||
-      tool === "doubt"
-    ) {
-      strokeSnapshotRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    } else {
-      ctx.beginPath();
-      ctx.moveTo(coords.x, coords.y);
-    }
-    setIsDrawing(true);
-  };
-
-  const draw = (
-    e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
-  ) => {
-    if (!isDrawing) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const coords = getCoordinates(e);
-    endPointRef.current = coords;
-
-    if (
-      tool === "line" ||
-      tool === "rect" ||
-      tool === "circle" ||
-      tool === "arrow" ||
-      tool === "doubt"
-    ) {
-      if (strokeSnapshotRef.current) {
-        ctx.putImageData(strokeSnapshotRef.current, 0, 0);
-      }
-      drawShape(ctx, tool, startPointRef.current, coords);
-      return;
-    }
-
-    ctx.save();
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-
-    if (tool === "eraser") {
-      ctx.strokeStyle = "#fffdf7";
-      ctx.lineWidth = lineWidth * 4;
-    } else if (tool === "highlighter") {
-      ctx.globalAlpha = 0.25;
-      ctx.strokeStyle = color === "#1d1b2e" ? "#ffc53d" : color;
-      ctx.lineWidth = lineWidth * 4.5;
-    } else {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = lineWidth;
-    }
-
-    ctx.lineTo(coords.x, coords.y);
-    ctx.stroke();
-    ctx.restore();
-  };
-
-  const stopDrawing = () => {
-    if (!isDrawing) return;
-    setIsDrawing(false);
-
-    const canvas = canvasRef.current;
-    if (tool === "doubt" && canvas) {
-      // Crop the circled/highlighted region and launch Socratic Doubt Review on that exact area
-      const ctx = canvas.getContext("2d");
-      const snap = strokeSnapshotRef.current;
-      const sx = Math.min(startPointRef.current.x, endPointRef.current.x);
-      const sy = Math.min(startPointRef.current.y, endPointRef.current.y);
-      const sw = Math.abs(endPointRef.current.x - startPointRef.current.x);
-      const sh = Math.abs(endPointRef.current.y - startPointRef.current.y);
-
-      if (snap && ctx) {
-        // Restore clean canvas without persistent dashed selection overlay
-        ctx.putImageData(snap, 0, 0);
-      }
-      strokeSnapshotRef.current = null;
-
-      if (sw >= 24 && sh >= 24) {
-        const dpr = 2;
-        const cropCanvas = document.createElement("canvas");
-        cropCanvas.width = Math.round(sw * dpr);
-        cropCanvas.height = Math.round(sh * dpr);
-        const cropCtx = cropCanvas.getContext("2d");
-        cropCtx?.drawImage(
-          canvas,
-          sx * dpr,
-          sy * dpr,
-          sw * dpr,
-          sh * dpr,
-          0,
-          0,
-          cropCanvas.width,
-          cropCanvas.height
-        );
-        const croppedBase64 = cropCanvas.toDataURL("image/png");
-        setTool("pen");
-        setShowReviewModal(true);
-        setReviewMode("hint");
-        handleAIReview("hint", {
-          croppedBase64,
-          regionHint: `Circled area at (${Math.round(sx)}, ${Math.round(sy)}) ${Math.round(sw)}x${Math.round(sh)}px`,
-        });
-      }
-      return;
-    }
-
-    strokeSnapshotRef.current = null;
-    lastActivityRef.current = Date.now();
-    strokeCountSinceReviewRef.current += 1;
-    saveState();
-  };
-
-  // Render normalized (0..100) AI visual commands step-by-step onto canvas
-  const renderAICommandsAnimated = useCallback(
-    async (commands: DrawCommand[]) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-
-      const dpr = 2;
-      const displayW = canvas.width / dpr;
-      const displayH = canvas.height / dpr;
-      renderBackground(ctx, displayW, displayH, gridMode);
-
-      const px = (v: number) => (v / 100) * displayW;
-      const py = (v: number) => (v / 100) * displayH;
-
-      for (const cmd of commands) {
-        ctx.save();
-        const strokeCol = cmd.color || "#1d1b2e";
-        ctx.strokeStyle = strokeCol;
-        ctx.fillStyle = strokeCol;
-        ctx.lineWidth = 2.4;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-
-        if (cmd.type === "rect" && cmd.x !== undefined && cmd.y !== undefined) {
-          const rw = px(cmd.w ?? 20);
-          const rh = py(cmd.h ?? 15);
-          ctx.fillStyle =
-            strokeCol === "#ffc53d" ? "rgba(255,197,61,0.25)" : "rgba(255,253,247,0.9)";
-          ctx.beginPath();
-          ctx.roundRect(px(cmd.x), py(cmd.y), rw, rh, 8);
-          ctx.fill();
-          ctx.stroke();
-        } else if (cmd.type === "circle" && cmd.cx !== undefined && cmd.cy !== undefined) {
-          ctx.beginPath();
-          ctx.arc(px(cmd.cx), py(cmd.cy), Math.max(4, px(cmd.r ?? 5)), 0, Math.PI * 2);
-          ctx.stroke();
-        } else if (
-          cmd.type === "line" &&
-          cmd.x1 !== undefined &&
-          cmd.y1 !== undefined &&
-          cmd.x2 !== undefined &&
-          cmd.y2 !== undefined
-        ) {
-          ctx.beginPath();
-          ctx.moveTo(px(cmd.x1), py(cmd.y1));
-          ctx.lineTo(px(cmd.x2), py(cmd.y2));
-          ctx.stroke();
-        } else if (
-          cmd.type === "arrow" &&
-          cmd.x1 !== undefined &&
-          cmd.y1 !== undefined &&
-          cmd.x2 !== undefined &&
-          cmd.y2 !== undefined
-        ) {
-          const x1 = px(cmd.x1);
-          const y1 = py(cmd.y1);
-          const x2 = px(cmd.x2);
-          const y2 = py(cmd.y2);
-          const angle = Math.atan2(y2 - y1, x2 - x1);
-          const head = 10;
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.lineTo(x2 - head * Math.cos(angle - Math.PI / 6), y2 - head * Math.sin(angle - Math.PI / 6));
-          ctx.moveTo(x2, y2);
-          ctx.lineTo(x2 - head * Math.cos(angle + Math.PI / 6), y2 - head * Math.sin(angle + Math.PI / 6));
-          ctx.stroke();
-        } else if (cmd.type === "curve" && Array.isArray(cmd.points) && cmd.points.length > 1) {
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.moveTo(px(cmd.points[0][0]), py(cmd.points[0][1]));
-          for (let i = 1; i < cmd.points.length; i++) {
-            ctx.lineTo(px(cmd.points[i][0]), py(cmd.points[i][1]));
-          }
-          ctx.stroke();
-        } else if (cmd.type === "text" && cmd.text && cmd.x !== undefined && cmd.y !== undefined) {
-          ctx.font = "700 13px Inter, system-ui, sans-serif";
-          ctx.textBaseline = "middle";
-          ctx.textAlign = cmd.align || "left";
-          ctx.fillText(cmd.text, px(cmd.x), py(cmd.y));
-        }
-
-        ctx.restore();
-        await new Promise((r) => setTimeout(r, 110));
-      }
-
-      saveState();
-    },
-    [gridMode, renderBackground, saveState]
-  );
-
-  // Teach on Board Handler (ChatTutor + HeyTutor visual lesson mode)
-  const handleTeachOnBoard = async () => {
-    const prompt = teachPrompt.trim();
-    if (!prompt || teachLoading) return;
-
-    setTeachLoading(true);
-    setReviewError(null);
-    setStuckNudge(false);
-
-    try {
-      const res = await api.post<{ success: boolean; lesson: VisualLesson }>(
-        "/api/whiteboard/teach",
-        {
-          prompt,
+      try {
+        const res = await api.post<{
+          success: boolean;
+          ai_meta?: AIMeta;
+          lesson: VisualLesson;
+        }>("/api/whiteboard/teach", {
+          prompt: cleanPrompt,
           depth: depthMode,
+          provider: "auto",
           user_id: user?.id,
+        });
+
+        clearTimeout(stageTimer);
+        setTeachStage("creating");
+
+        if (!res?.lesson) {
+          throw new Error("AI did not return a structured diagram payload.");
         }
-      );
-      if (res?.lesson) {
+
+        let offsetX = 0;
+        const offsetY = 0;
+        if (mergeMode === "append" && elements.length > 0) {
+          let maxX = 0;
+          for (const el of elements) {
+            const b = getElementBounds(el);
+            if (b.x + b.w > maxX) maxX = b.x + b.w;
+          }
+          offsetX = maxX + 100;
+        }
+
+        const generated = diagramLessonToElements(res.lesson, offsetX, offsetY);
+        if (generated.length === 0) {
+          throw new Error("AI returned a response without renderable diagram elements. Please retry.");
+        }
+
+        const nextElements =
+          mergeMode === "append" ? [...elements, ...generated] : generated;
+
+        if (mergeMode === "replace") {
+          setLegacyBgImage(null);
+        }
+
         setActiveLesson(res.lesson);
+        setSelectedId(null);
+        commitElements(nextElements);
+
+        // Fit generated elements cleanly into view
+        const w = canvasSize.w || 960;
+        const h = canvasSize.h || 460;
+        setViewport(computeFitViewport(nextElements, w, h, 36));
+
+        const shapeCount = generated.filter(
+          (g) => g.kind === "shape" && g.shapeType !== "group"
+        ).length;
+        const edgeCount = generated.filter((g) => g.kind === "connector").length;
+        setTeachSuccessMeta({
+          nodes: shapeCount,
+          edges: edgeCount,
+          provider: res.ai_meta?.provider,
+          model: res.ai_meta?.model,
+          cached: res.ai_meta?.cached,
+        });
+
         speakNarration(res.lesson.spoken_explanation);
-        if (res.lesson.draw_commands && res.lesson.draw_commands.length > 0) {
-          await renderAICommandsAnimated(res.lesson.draw_commands);
-        }
+      } catch (err: unknown) {
+        clearTimeout(stageTimer);
+        setTeachError(
+          err instanceof Error
+            ? err.message
+            : "Could not generate diagram on the board. Please retry."
+        );
+      } finally {
+        setTeachLoading(false);
+        setTeachStage("idle");
       }
-    } catch (err: unknown) {
-      setReviewError(err instanceof Error ? err.message : "Could not generate visual board lesson.");
-    } finally {
-      setTeachLoading(false);
+    },
+    [canvasSize.h, canvasSize.w, commitElements, depthMode, elements, speakNarration, teachLoading, user?.id]
+  );
+
+  const handleTeachOnBoard = (promptOverride?: string) => {
+    const promptToUse = (promptOverride ?? teachPrompt).trim();
+    if (!promptToUse || teachLoading) return;
+    if (promptOverride) setTeachPrompt(promptOverride);
+
+    if (elements.length > 0 || legacyBgImage) {
+      setPendingOverwritePrompt(promptToUse);
+      return;
     }
+    void executeTeach(promptToUse, "replace");
   };
 
-  // Save lesson/feedback to OpenTutor-style Memory Bank
+  // Pin Socratic hint as an editable vector sticky note
+  const stampTutorNoteOnBoard = (noteText: string) => {
+    const trimmed = (noteText || "").trim();
+    if (!trimmed) return;
+    const sticky: BoardElement = {
+      id: `note_${Date.now()}`,
+      kind: "shape",
+      shapeType: "rect",
+      x: 40,
+      y: 40,
+      width: 280,
+      height: 82,
+      color: "#ffc53d",
+      strokeWidth: 2.5,
+      label: `Tutor Hint: ${trimmed.slice(0, 90)}`,
+    };
+    const next = [...elements, sticky];
+    commitElements(next);
+    setSelectedId(sticky.id);
+    setTool("select");
+  };
+
+  // Save Concept to Memory Bank
   const handleSaveToMemory = async (topicTitle: string, noteContent: string) => {
     try {
       await api.post("/api/memory/add", {
@@ -778,186 +644,527 @@ export default function Whiteboard() {
       setMemorySavedMsg("Saved concept to Learning Twin Memory Bank!");
       setTimeout(() => setMemorySavedMsg(null), 3500);
     } catch {
-      setReviewError("Failed to save note to Memory Bank.");
+      setTeachError("Failed to save note to Memory Bank.");
     }
   };
 
+  // Apply Vector Template
   const applyTemplate = (tpl: TemplateType) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    setTextEditor(null);
+    setSelectedId(null);
+    setLegacyBgImage(null);
+    setTeachError(null);
+    setTeachSuccessMeta(null);
+    const next = buildTemplateElements(tpl);
+    commitElements(next);
+    fitToElements(next);
+  };
 
-    setTextInputPos(null);
-    const displayW = canvas.width / 2;
-    const displayH = canvas.height / 2;
-    renderBackground(ctx, displayW, displayH, gridMode);
-
-    ctx.save();
-    ctx.strokeStyle = "#1d1b2e";
-    ctx.fillStyle = "#1d1b2e";
-    ctx.lineWidth = 2;
-    ctx.font = "700 13px monospace";
-
-    if (tpl === "axes") {
-      const cx = displayW / 2;
-      const cy = displayH / 2;
-      ctx.beginPath();
-      ctx.moveTo(40, cy);
-      ctx.lineTo(displayW - 40, cy);
-      ctx.moveTo(cx, 30);
-      ctx.lineTo(cx, displayH - 30);
-      ctx.stroke();
-      ctx.fillText("x", displayW - 34, cy - 8);
-      ctx.fillText("y", cx + 8, 36);
-      ctx.fillText("(0,0)", cx + 6, cy + 16);
-    } else if (tpl === "flowchart") {
-      const cx = displayW / 2;
-      ctx.strokeRect(cx - 80, 40, 160, 48);
-      ctx.fillText("Input / State", cx - 50, 68);
-      ctx.beginPath();
-      ctx.moveTo(cx, 88);
-      ctx.lineTo(cx, 130);
-      ctx.stroke();
-      ctx.strokeRect(cx - 95, 130, 190, 56);
-      ctx.fillText("Process / Step ?", cx - 64, 162);
-    } else if (tpl === "derivative") {
-      ctx.font = "700 16px Inter, sans-serif";
-      ctx.fillText("Problem Workspace:", 36, 42);
-      ctx.font = "600 15px monospace";
-      ctx.fillStyle = "#5b5670";
-      ctx.fillText("Given:  ", 36, 84);
-      ctx.fillText("Step 1: ", 36, 136);
-      ctx.fillText("Step 2: ", 36, 188);
-      ctx.beginPath();
-      ctx.moveTo(36, 102);
-      ctx.lineTo(displayW - 48, 102);
-      ctx.strokeStyle = "rgba(29,27,46,0.18)";
-      ctx.stroke();
+  // Commit inline text editor (new text OR editing shape/text label)
+  const commitTextEditor = () => {
+    if (!textEditor) return;
+    const value = textEditor.value.trim();
+    if (!value) {
+      setTextEditor(null);
+      return;
     }
 
-    ctx.restore();
-    saveState();
+    if (textEditor.mode === "edit" && textEditor.elementId) {
+      const updated = elements.map((el) => {
+        if (el.id !== textEditor.elementId) return el;
+        if (el.kind === "shape") return { ...el, label: value };
+        if (el.kind === "text") return { ...el, text: value };
+        if (el.kind === "connector") return { ...el, label: value };
+        return el;
+      });
+      commitElements(updated);
+      setTextEditor(null);
+      return;
+    }
+
+    const textEl: BoardElement = {
+      id: `txt_${Date.now()}`,
+      kind: "text",
+      x: textEditor.worldX,
+      y: textEditor.worldY,
+      text: value,
+      fontSize: Math.max(14, 12 + lineWidth * 1.4),
+      color,
+    };
+    const next = [...elements, textEl];
+    commitElements(next);
+    setSelectedId(textEl.id);
+    setTextEditor(null);
+  };
+
+  // Double-click element to edit label/text
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const pt = screenToWorld(e.clientX, e.clientY, rect, viewport);
+    const hit = hitTestElement(pt.x, pt.y, elements, viewport.zoom);
+    if (!hit) return;
+
+    if (hit.kind === "shape" || hit.kind === "text" || hit.kind === "connector") {
+      const initial =
+        hit.kind === "shape"
+          ? hit.label || ""
+          : hit.kind === "text"
+            ? hit.text
+            : hit.label || "";
+      const screen = worldToScreen(
+        hit.kind === "connector" ? (hit.x1 + hit.x2) / 2 : hit.x,
+        hit.kind === "connector" ? (hit.y1 + hit.y2) / 2 : hit.y,
+        viewport
+      );
+      setSelectedId(hit.id);
+      setTextEditor({
+        mode: "edit",
+        elementId: hit.id,
+        worldX: pt.x,
+        worldY: pt.y,
+        screenX: screen.x,
+        screenY: screen.y,
+        value: initial,
+      });
+    }
+  };
+
+  // Pointer Down
+  const handlePointerDown = (
+    e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
+  ) => {
+    if (textEditor) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const client = getClientPoint(e);
+    if (!client) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const world = screenToWorld(client.clientX, client.clientY, rect, viewport);
+    setStuckNudge(false);
+
+    // Pan mode (Hand tool, Space held, or Middle click)
+    const isMiddleMouse = "button" in e && e.button === 1;
+    if (tool === "hand" || spaceHeldRef.current || isMiddleMouse) {
+      interactionRef.current = {
+        kind: "pan",
+        startClientX: client.clientX,
+        startClientY: client.clientY,
+        origPanX: viewport.panX,
+        origPanY: viewport.panY,
+      };
+      return;
+    }
+
+    if (tool === "text") {
+      setTextEditor({
+        mode: "new",
+        worldX: world.x,
+        worldY: world.y,
+        screenX: client.clientX - rect.left,
+        screenY: client.clientY - rect.top,
+        value: "",
+      });
+      return;
+    }
+
+    if (tool === "select") {
+      if (selectedId) {
+        const currentSelected = elements.find((el) => el.id === selectedId);
+        if (
+          currentSelected &&
+          currentSelected.kind === "shape" &&
+          hitTestResizeHandle(world.x, world.y, currentSelected, viewport.zoom)
+        ) {
+          interactionRef.current = {
+            kind: "resize",
+            elementId: currentSelected.id,
+            origX: currentSelected.x,
+            origY: currentSelected.y,
+            origW: currentSelected.width,
+            origH: currentSelected.height,
+            startWorldX: world.x,
+            startWorldY: world.y,
+            resized: false,
+          };
+          return;
+        }
+      }
+
+      const hit = hitTestElement(world.x, world.y, elements, viewport.zoom);
+      if (hit) {
+        setSelectedId(hit.id);
+        interactionRef.current = {
+          kind: "move",
+          elementId: hit.id,
+          startWorldX: world.x,
+          startWorldY: world.y,
+          snapshot: elements,
+          moved: false,
+        };
+      } else {
+        setSelectedId(null);
+        interactionRef.current = { kind: "none" };
+      }
+      return;
+    }
+
+    if (tool === "eraser") {
+      const hit = hitTestElement(world.x, world.y, elements, viewport.zoom);
+      let erased = false;
+      let nextList = elements;
+      if (hit) {
+        erased = true;
+        nextList = elements.filter(
+          (el) =>
+            el.id !== hit.id &&
+            !(el.kind === "connector" && (el.sourceId === hit.id || el.targetId === hit.id))
+        );
+        setElements(nextList);
+        if (selectedId === hit.id) setSelectedId(null);
+      }
+      interactionRef.current = { kind: "erase", erasedAny: erased, latestElements: nextList };
+      return;
+    }
+
+    if (tool === "doubt") {
+      interactionRef.current = {
+        kind: "doubt",
+        startWorldX: world.x,
+        startWorldY: world.y,
+      };
+      setDoubtBox({ x: world.x, y: world.y, w: 0, h: 0 });
+      return;
+    }
+
+    // Drawing tools: pen, highlighter, line, rect, circle, arrow
+    const id = `el_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    interactionRef.current = { kind: "draw", startWorldX: world.x, startWorldY: world.y };
+
+    if (tool === "pen" || tool === "highlighter") {
+      setDraftElement({
+        id,
+        kind: "stroke",
+        strokeType: tool,
+        points: [{ x: world.x, y: world.y }],
+        color,
+        strokeWidth: lineWidth,
+      });
+    } else if (tool === "line" || tool === "arrow") {
+      setDraftElement({
+        id,
+        kind: "connector",
+        connectorType: tool,
+        x1: world.x,
+        y1: world.y,
+        x2: world.x,
+        y2: world.y,
+        color,
+        strokeWidth: lineWidth,
+      });
+    } else if (tool === "rect" || tool === "circle") {
+      setDraftElement({
+        id,
+        kind: "shape",
+        shapeType: tool,
+        x: world.x,
+        y: world.y,
+        width: 24,
+        height: 24,
+        color,
+        strokeWidth: lineWidth,
+      });
+    }
+  };
+
+  // Pointer Move
+  const handlePointerMove = (
+    e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>
+  ) => {
+    const mode = interactionRef.current;
+    if (mode.kind === "none") return;
+
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const client = getClientPoint(e);
+    if (!client) return;
+
+    if (mode.kind === "pan") {
+      const dx = client.clientX - mode.startClientX;
+      const dy = client.clientY - mode.startClientY;
+      setViewport((prev) => ({
+        ...prev,
+        panX: mode.origPanX + dx,
+        panY: mode.origPanY + dy,
+      }));
+      return;
+    }
+
+    const rect = canvas.getBoundingClientRect();
+    const world = screenToWorld(client.clientX, client.clientY, rect, viewport);
+
+    if (mode.kind === "move") {
+      const dx = world.x - mode.startWorldX;
+      const dy = world.y - mode.startWorldY;
+      if (Math.hypot(dx, dy) > 1.5) mode.moved = true;
+
+      let next = mode.snapshot.map((el) => {
+        if (el.id !== mode.elementId) return el;
+        if (el.kind === "shape") {
+          return { ...el, x: el.x + dx, y: el.y + dy };
+        }
+        if (el.kind === "text") {
+          return { ...el, x: el.x + dx, y: el.y + dy };
+        }
+        if (el.kind === "connector") {
+          return {
+            ...el,
+            x1: el.x1 + dx,
+            y1: el.y1 + dy,
+            x2: el.x2 + dx,
+            y2: el.y2 + dy,
+          };
+        }
+        if (el.kind === "stroke") {
+          return {
+            ...el,
+            points: el.points.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })),
+          };
+        }
+        return el;
+      });
+      next = syncConnectedEdges(next, mode.elementId);
+      mode.latestElements = next;
+      setElements(next);
+      return;
+    }
+
+    if (mode.kind === "resize") {
+      const dx = world.x - mode.startWorldX;
+      const dy = world.y - mode.startWorldY;
+      if (Math.hypot(dx, dy) > 1.5) mode.resized = true;
+      const nextW = Math.max(80, mode.origW + dx);
+      const nextH = Math.max(44, mode.origH + dy);
+      setElements((prev) => {
+        const updated = prev.map((el) =>
+          el.id === mode.elementId && el.kind === "shape"
+            ? { ...el, width: nextW, height: nextH }
+            : el
+        );
+        const synced = syncConnectedEdges(updated, mode.elementId);
+        mode.latestElements = synced;
+        return synced;
+      });
+      return;
+    }
+
+    if (mode.kind === "erase") {
+      const currentList = mode.latestElements || elements;
+      const hit = hitTestElement(world.x, world.y, currentList, viewport.zoom);
+      if (hit) {
+        mode.erasedAny = true;
+        const filtered = currentList.filter(
+          (el) =>
+            el.id !== hit.id &&
+            !(el.kind === "connector" && (el.sourceId === hit.id || el.targetId === hit.id))
+        );
+        mode.latestElements = filtered;
+        setElements(filtered);
+      }
+      return;
+    }
+
+    if (mode.kind === "doubt") {
+      const x = Math.min(mode.startWorldX, world.x);
+      const y = Math.min(mode.startWorldY, world.y);
+      const w = Math.abs(world.x - mode.startWorldX);
+      const h = Math.abs(world.y - mode.startWorldY);
+      setDoubtBox({ x, y, w, h });
+      return;
+    }
+
+    if (mode.kind === "draw" && draftElement) {
+      if (draftElement.kind === "stroke") {
+        setDraftElement({
+          ...draftElement,
+          points: [...draftElement.points, { x: world.x, y: world.y }],
+        });
+      } else if (draftElement.kind === "connector") {
+        setDraftElement({
+          ...draftElement,
+          x2: world.x,
+          y2: world.y,
+        });
+      } else if (draftElement.kind === "shape") {
+        setDraftElement({
+          ...draftElement,
+          x: Math.min(mode.startWorldX, world.x),
+          y: Math.min(mode.startWorldY, world.y),
+          width: Math.max(24, Math.abs(world.x - mode.startWorldX)),
+          height: Math.max(24, Math.abs(world.y - mode.startWorldY)),
+        });
+      }
+    }
+  };
+
+  // Pointer Up
+  const handlePointerUp = () => {
+    const mode = interactionRef.current;
+    interactionRef.current = { kind: "none" };
+
+    if (mode.kind === "move" && mode.moved) {
+      commitElements(mode.latestElements || elements);
+      return;
+    }
+
+    if (mode.kind === "resize" && mode.resized) {
+      commitElements(mode.latestElements || elements);
+      return;
+    }
+
+    if (mode.kind === "erase" && mode.erasedAny) {
+      commitElements(mode.latestElements || elements);
+      return;
+    }
+
+    if (mode.kind === "doubt") {
+      const box = doubtBox;
+      setDoubtBox(null);
+      if (box && box.w > 18 && box.h > 18 && canvasRef.current) {
+        const cropCanvas = document.createElement("canvas");
+        cropCanvas.width = 480;
+        cropCanvas.height = 320;
+        const cctx = cropCanvas.getContext("2d");
+        if (cctx) {
+          const pad = 12;
+          const fitScale = Math.min(480 / (box.w + pad * 2), 320 / (box.h + pad * 2));
+          const vp: ViewportState = {
+            zoom: fitScale,
+            panX: 240 - (box.x + box.w / 2) * fitScale,
+            panY: 160 - (box.y + box.h / 2) * fitScale,
+          };
+          drawScene(cctx, 480, 320, "none", elements, vp, { legacyBgImage });
+          const croppedBase64 = cropCanvas.toDataURL("image/png");
+          setShowReviewModal(true);
+          void handleAIReview("hint", {
+            croppedBase64,
+            regionHint: `Spotlight region (${Math.round(box.x)}, ${Math.round(box.y)})`,
+          });
+        }
+      }
+      return;
+    }
+
+    if (mode.kind === "draw" && draftElement) {
+      let toCommit: BoardElement | null = draftElement;
+      if (draftElement.kind === "stroke" && draftElement.points.length < 2) {
+        toCommit = null;
+      } else if (draftElement.kind === "connector") {
+        const dist = Math.hypot(draftElement.x2 - draftElement.x1, draftElement.y2 - draftElement.y1);
+        if (dist < 8) toCommit = null;
+      } else if (draftElement.kind === "shape") {
+        if (draftElement.width < 28 && draftElement.height < 28) {
+          toCommit = { ...draftElement, width: 140, height: 64 };
+        }
+      }
+      setDraftElement(null);
+      if (toCommit) {
+        const next = [...elements, toCommit];
+        commitElements(next);
+        if (toCommit.kind === "shape") {
+          setSelectedId(toCommit.id);
+        }
+      }
+    }
+  };
+
+  // Ctrl/Meta + Wheel zoom centered around pointer
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.1 : 0.91;
+
+    setViewport((prev) => {
+      const nextZoom = Math.max(0.35, Math.min(2.5, Number((prev.zoom * factor).toFixed(2))));
+      const wx = (sx - prev.panX) / prev.zoom;
+      const wy = (sy - prev.panY) / prev.zoom;
+      return {
+        zoom: nextZoom,
+        panX: sx - wx * nextZoom,
+        panY: sy - wy * nextZoom,
+      };
+    });
   };
 
   const clearCanvas = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    setTextInputPos(null);
-    setStuckNudge(false);
-    strokeCountSinceReviewRef.current = 0;
-    const displayW = canvas.width / 2;
-    const displayH = canvas.height / 2;
-    renderBackground(ctx, displayW, displayH, gridMode);
-    saveState();
+    setTextEditor(null);
+    setSelectedId(null);
+    setLegacyBgImage(null);
+    setActiveLesson(null);
+    setTeachError(null);
+    setTeachSuccessMeta(null);
+    setPendingOverwritePrompt(null);
+    commitElements([]);
+    setViewport({ panX: 0, panY: 0, zoom: 1 });
   };
 
   const handleDownload = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const dataUrl = exportSceneToPngDataUrl(elements, legacyBgImage);
+    if (!dataUrl) return;
     const link = document.createElement("a");
     link.download = `anvix-whiteboard-${Date.now()}.png`;
-    link.href = canvas.toDataURL("image/png");
+    link.href = dataUrl;
     link.click();
   };
 
-  // Stamp AI Tutor feedback note directly onto canvas (ChatTutor visual-feedback loop)
-  const stampTutorNoteOnBoard = (note: string) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !note.trim()) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const displayW = canvas.width / 2;
-    const boxW = Math.min(280, Math.max(200, displayW - 32));
-    const boxX = displayW - boxW - 16;
-    const boxY = 16;
-
-    ctx.save();
-    ctx.font = "600 12px Inter, system-ui, sans-serif";
-    const words = note.trim().split(/\s+/);
-    const lines: string[] = [];
-    let currentLine = "";
-    for (const word of words) {
-      const candidate = currentLine ? `${currentLine} ${word}` : word;
-      if (ctx.measureText(candidate).width > boxW - 24) {
-        if (currentLine) lines.push(currentLine);
-        currentLine = word;
-      } else {
-        currentLine = candidate;
-      }
-      if (lines.length >= 4) break;
-    }
-    if (currentLine && lines.length < 4) lines.push(currentLine);
-
-    const boxH = 38 + lines.length * 16;
-    ctx.fillStyle = "#fff1c2";
-    ctx.strokeStyle = "#1d1b2e";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.roundRect(boxX, boxY, boxW, boxH, 10);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = "#1d1b2e";
-    ctx.font = "700 11px monospace";
-    ctx.fillText("ANVIX TUTOR HINT", boxX + 12, boxY + 20);
-
-    ctx.font = "600 12px Inter, system-ui, sans-serif";
-    lines.forEach((line, idx) => {
-      ctx.fillText(line, boxX + 12, boxY + 38 + idx * 16);
-    });
-    ctx.restore();
-    saveState();
-  };
-
-  // Save Whiteboard Session
+  // Save Board Session (Vector JSON v2 format)
   const handleSaveBoard = async () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const dataUrl = canvas.toDataURL("image/png");
     setSavingLoading(true);
     setSaveSuccessMsg(null);
-
     try {
+      const payload = JSON.stringify({
+        version: 2,
+        elements,
+        viewport,
+      });
       await api.post("/api/whiteboard/save", {
         title:
           saveTitle.trim() ||
+          activeLesson?.title ||
           `Whiteboard - ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
-        canvas_data: dataUrl,
+        canvas_data: payload,
         user_id: user?.id,
-        topic: activeLesson?.detected_topic || reviewResult?.detected_topic || "Math / Diagram",
+        topic: activeLesson?.detected_topic || reviewResult?.detected_topic || "Diagram / Notes",
       });
       setSaveSuccessMsg("Board saved successfully!");
       setSaveTitle("");
       setTimeout(() => setSaveSuccessMsg(null), 3000);
     } catch {
-      setReviewError("Failed to save board session. Please verify you are signed in.");
+      setTeachError("Failed to save board session. Please verify you are signed in.");
     } finally {
       setSavingLoading(false);
     }
   };
 
-  // Fetch Saved Boards
   const fetchSavedBoards = async () => {
     setShowSavedModal(true);
     try {
       const res = await api.get<{ sessions: SavedSession[] }>(
         `/api/whiteboard/list?user_id=${user?.id || ""}`
       );
-      if (res?.sessions) {
-        setSavedSessions(res.sessions);
-      }
+      if (res?.sessions) setSavedSessions(res.sessions);
     } catch {
       setSavedSessions([]);
     }
   };
 
-  // Load Saved Board to Canvas
   const loadSavedBoard = async (sessionId: string) => {
     try {
       const res = await api.get<{ canvas_data: string }>(
@@ -965,35 +1172,47 @@ export default function Whiteboard() {
       );
       if (!res?.canvas_data) return;
 
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
+      if (res.canvas_data.trim().startsWith("{")) {
+        const parsed = JSON.parse(res.canvas_data);
+        const loadedElements: BoardElement[] = Array.isArray(parsed.elements) ? parsed.elements : [];
+        setLegacyBgImage(null);
+        setSelectedId(null);
+        commitElements(loadedElements);
+        fitToElements(loadedElements);
+        setShowSavedModal(false);
+        return;
+      }
 
+      // Backward compatibility for legacy PNG saved boards
       const img = new Image();
       img.onload = () => {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width / 2, canvas.height / 2);
-        saveState();
+        setLegacyBgImage(img);
+        commitElements([]);
+        setViewport({ panX: 0, panY: 0, zoom: 1 });
         setShowSavedModal(false);
       };
       img.src = res.canvas_data;
     } catch {
-      setReviewError("Failed to load whiteboard session.");
+      setTeachError("Failed to load whiteboard session.");
     }
   };
 
-  // Delete Saved Board
   const deleteSavedBoard = async (sessionId: string) => {
     try {
       await api.delete(`/api/whiteboard/${sessionId}?user_id=${user?.id || ""}`);
       setSavedSessions((prev) => prev.filter((s) => s.id !== sessionId));
     } catch {
-      setReviewError("Could not delete session.");
+      setTeachError("Could not delete session.");
     }
   };
 
   const toolItems: Array<{ id: ToolType; label: string; icon: React.ReactNode; title?: string }> = [
+    {
+      id: "select",
+      label: "Select",
+      icon: <MousePointer2 className="w-3.5 h-3.5" />,
+      title: "Select, drag, resize, or double-click text to edit",
+    },
     { id: "pen", label: "Pen", icon: <Pen className="w-3.5 h-3.5" /> },
     { id: "highlighter", label: "Highlight", icon: <Highlighter className="w-3.5 h-3.5" /> },
     { id: "line", label: "Line", icon: <Minus className="w-3.5 h-3.5" /> },
@@ -1002,6 +1221,12 @@ export default function Whiteboard() {
     { id: "arrow", label: "Arrow", icon: <ArrowUpRight className="w-3.5 h-3.5" /> },
     { id: "text", label: "Text", icon: <Type className="w-3.5 h-3.5" /> },
     {
+      id: "hand",
+      label: "Pan",
+      icon: <Hand className="w-3.5 h-3.5" />,
+      title: "Pan canvas (or hold Space + drag)",
+    },
+    {
       id: "doubt",
       label: "Ask Doubt",
       icon: <ScanSearch className="w-3.5 h-3.5" />,
@@ -1009,6 +1234,17 @@ export default function Whiteboard() {
     },
     { id: "eraser", label: "Eraser", icon: <Eraser className="w-3.5 h-3.5" /> },
   ];
+
+  const canvasCursor =
+    tool === "hand" || isSpacePan
+      ? "cursor-grab"
+      : tool === "select"
+        ? "cursor-default"
+        : tool === "text"
+          ? "cursor-text"
+          : tool === "doubt"
+            ? "cursor-zoom-in"
+            : "cursor-crosshair";
 
   return (
     <div
@@ -1026,11 +1262,11 @@ export default function Whiteboard() {
             <h3 className="font-display font-bold text-sm text-[#1d1b2e] flex flex-wrap items-center gap-1.5">
               <span>Interactive AI Whiteboard Tutor</span>
               <span className="text-[10px] px-2 py-0.5 rounded-lg bg-[#ffc53d] text-[#1d1b2e] border border-[#1d1b2e] font-mono font-bold">
-                Draws + Socratic Vision
+                Editable Vector AI
               </span>
             </h3>
             <p className="text-[11px] text-[#5b5670] font-medium">
-              Ask AI to draw a lesson, circle doubts on your work, or verify steps with Vision OCR
+              Generate editable diagrams with AI, drag &amp; edit any block, or verify steps with Vision OCR
             </p>
           </div>
         </div>
@@ -1068,7 +1304,7 @@ export default function Whiteboard() {
             size="sm"
             onClick={() => {
               setShowReviewModal(true);
-              if (!reviewResult) handleAIReview();
+              if (!reviewResult) void handleAIReview();
             }}
             icon={<Sparkles className="w-3.5 h-3.5" />}
           >
@@ -1096,31 +1332,125 @@ export default function Whiteboard() {
         </div>
       </div>
 
-      {/* ChatTutor / HeyTutor "Teach on Board" Prompt Bar */}
-      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 bg-[#fff7e8] p-2.5 rounded-2xl border-2 border-[#1d1b2e]">
-        <Wand2 className="w-4 h-4 text-[#7B5CF0] shrink-0 ml-1" />
-        <input
-          type="text"
-          value={teachPrompt}
-          onChange={(e) => setTeachPrompt(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && handleTeachOnBoard()}
-          placeholder="Ask AI to draw & teach on the board (e.g. Plot quadratic parabola, CPU scheduling, Ohm's Law)..."
-          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-[#fffdf7] border border-[#1d1b2e]/30 text-xs text-[#1d1b2e] font-medium focus:outline-none focus:border-[#1d1b2e]"
-        />
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={handleTeachOnBoard}
-          loading={teachLoading}
-          icon={<Wand2 className="w-3.5 h-3.5" />}
-        >
-          Teach on Board
-        </Button>
+      {/* "Teach on Board" AI Diagram Prompt Bar */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 bg-[#fff7e8] p-2.5 rounded-2xl border-2 border-[#1d1b2e]">
+          <Wand2 className="w-4 h-4 text-[#7B5CF0] shrink-0 ml-1" />
+          <input
+            type="text"
+            value={teachPrompt}
+            onChange={(e) => setTeachPrompt(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleTeachOnBoard()}
+            placeholder="Describe a diagram to draw (e.g. Create an AI model system diagram, DBMS architecture, ML flowchart)..."
+            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-[#fffdf7] border border-[#1d1b2e]/30 text-xs text-[#1d1b2e] font-medium focus:outline-none focus:border-[#1d1b2e]"
+          />
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => handleTeachOnBoard()}
+            loading={teachLoading}
+            icon={<Wand2 className="w-3.5 h-3.5" />}
+          >
+            {teachLoading ? "Generating..." : "Teach on Board"}
+          </Button>
+        </div>
+
+        {/* Two-Stage AI Progress Status */}
+        {teachLoading && (
+          <div className="px-3.5 py-2 rounded-xl bg-[#fff1c2] border-2 border-[#1d1b2e] text-xs font-bold text-[#1d1b2e] flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-[#7B5CF0] shrink-0" />
+            <span>
+              {teachStage === "understanding"
+                ? "Understanding your prompt..."
+                : "Creating structured diagram on canvas..."}
+            </span>
+          </div>
+        )}
+
+        {/* Visible Inline Error Banner + Retry */}
+        {teachError && !teachLoading && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-[#fee2e2] border-2 border-[#dc2626] text-xs text-[#dc2626] font-bold flex flex-wrap items-center justify-between gap-2 shadow-[0_2px_0_#dc2626]">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{teachError}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {teachPrompt.trim() && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void executeTeach(teachPrompt, elements.length > 0 ? "replace" : "replace")}
+                  icon={<RefreshCw className="w-3 h-3" />}
+                >
+                  Retry
+                </Button>
+              )}
+              <button
+                type="button"
+                onClick={() => setTeachError(null)}
+                className="p-1 text-[#dc2626] hover:opacity-75"
+                aria-label="Dismiss error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Non-Destructive Overwrite Guard when Canvas Already Has Drawings */}
+        {pendingOverwritePrompt && !teachLoading && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-[#fff1c2] border-2 border-[#1d1b2e] text-xs flex flex-wrap items-center justify-between gap-2 shadow-[0_2px_0_#1d1b2e]">
+            <span className="font-bold text-[#1d1b2e]">
+              Your board already has elements. Replace existing canvas or add diagram next to it?
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="brand"
+                onClick={() => void executeTeach(pendingOverwritePrompt, "replace")}
+              >
+                Replace Canvas
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void executeTeach(pendingOverwritePrompt, "append")}
+              >
+                Add Next to Existing
+              </Button>
+              <button
+                type="button"
+                onClick={() => setPendingOverwritePrompt(null)}
+                className="px-2 py-1 font-bold text-[#5b5670] hover:text-[#1d1b2e]"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* AI Diagram Success Confirmation */}
+        {teachSuccessMeta && !teachLoading && !teachError && (
+          <div className="px-3.5 py-2 rounded-xl bg-[#2fb27a]/15 border-2 border-[#2fb27a] text-xs text-[#1d1b2e] font-bold flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#2fb27a] shrink-0" />
+              Diagram generated: {teachSuccessMeta.nodes} shapes, {teachSuccessMeta.edges} connections
+              {teachSuccessMeta.provider
+                ? ` via ${teachSuccessMeta.provider}${teachSuccessMeta.model ? ` (${teachSuccessMeta.model})` : ""}`
+                : ""}
+              {teachSuccessMeta.cached ? " • cached" : ""}
+              . Drag, resize, or double-click any element to edit.
+            </span>
+            <Button size="sm" variant="secondary" onClick={() => fitToElements()}>
+              Fit Canvas
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Responsive Balanced Two-Row Drawing Toolbar */}
       <div className="space-y-2.5 bg-[#fff1c2] p-3 rounded-2xl border-2 border-[#1d1b2e] shadow-[0_2px_0_#1d1b2e] text-xs min-w-0">
-        {/* Row 1: Drawing & Doubt Tools */}
+        {/* Row 1: Drawing & Editing Tools */}
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           {toolItems.map((item) => (
             <Button
@@ -1129,7 +1459,7 @@ export default function Whiteboard() {
               size="sm"
               onClick={() => {
                 setTool(item.id);
-                setTextInputPos(null);
+                setTextEditor(null);
               }}
               title={item.title}
               icon={item.icon}
@@ -1141,7 +1471,7 @@ export default function Whiteboard() {
 
         <div className="h-[1.5px] bg-[#1d1b2e]/15" />
 
-        {/* Row 2: Colors & Stroke (left) + Templates, Grid & Canvas Actions (right) */}
+        {/* Row 2: Colors & Stroke (left) + Zoom, Templates, Grid & Canvas Actions (right) */}
         <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             <div className="flex items-center gap-1.5">
@@ -1151,7 +1481,14 @@ export default function Whiteboard() {
                   type="button"
                   onClick={() => {
                     setColor(c.value);
-                    if (tool === "eraser" || tool === "doubt") setTool("pen");
+                    if (selectedId) {
+                      const recolored = elements.map((el) =>
+                        el.id === selectedId && "color" in el ? { ...el, color: c.value } : el
+                      );
+                      commitElements(recolored);
+                    } else if (tool === "eraser" || tool === "doubt" || tool === "hand") {
+                      setTool("pen");
+                    }
                   }}
                   className={`w-6 h-6 rounded-full border-2 transition-transform shrink-0 ${
                     color === c.value && tool !== "eraser" && tool !== "doubt"
@@ -1179,6 +1516,46 @@ export default function Whiteboard() {
                 aria-label="Stroke width"
               />
             </div>
+
+            {/* Zoom Controls */}
+            <div className="flex items-center gap-1 bg-[#fffdf7] px-1.5 py-0.5 rounded-lg border-2 border-[#1d1b2e] shadow-[0_2px_0_#1d1b2e]">
+              <button
+                type="button"
+                onClick={() => adjustZoom(-0.15)}
+                className="p-1 text-[#1d1b2e] hover:bg-[#fff1c2] rounded"
+                aria-label="Zoom out"
+                title="Zoom Out"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewport({ panX: 0, panY: 0, zoom: 1 })}
+                className="px-1.5 text-[11px] font-mono font-bold text-[#1d1b2e]"
+                title="Reset Zoom to 100%"
+              >
+                {Math.round(viewport.zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => adjustZoom(0.15)}
+                className="p-1 text-[#1d1b2e] hover:bg-[#fff1c2] rounded"
+                aria-label="Zoom in"
+                title="Zoom In"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => fitToElements()}
+                className="p-1 text-[#7B5CF0] hover:bg-[#fff1c2] rounded flex items-center gap-0.5 text-[11px] font-bold"
+                aria-label="Fit diagram to canvas"
+                title="Fit Diagram to View"
+              >
+                <Focus className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Fit</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1197,7 +1574,7 @@ export default function Whiteboard() {
                 Templates
               </option>
               <option value="axes">X/Y Graph Axes</option>
-              <option value="flowchart">Flowchart Box</option>
+              <option value="flowchart">Flowchart Starter</option>
               <option value="derivative">Step Sheet</option>
               <option value="blank">Blank Grid</option>
             </select>
@@ -1222,7 +1599,7 @@ export default function Whiteboard() {
               onClick={handleUndo}
               disabled={historyIndex <= 0}
               icon={<Undo className="w-3.5 h-3.5" />}
-              aria-label="Undo stroke"
+              aria-label="Undo"
               title="Undo (Ctrl+Z)"
             />
 
@@ -1232,9 +1609,20 @@ export default function Whiteboard() {
               onClick={handleRedo}
               disabled={historyIndex >= history.length - 1}
               icon={<Redo className="w-3.5 h-3.5" />}
-              aria-label="Redo stroke"
+              aria-label="Redo"
               title="Redo (Ctrl+Y)"
             />
+
+            {selectedId && (
+              <IconButton
+                variant="secondary"
+                size="sm"
+                onClick={deleteSelectedElement}
+                icon={<X className="w-3.5 h-3.5 text-[#dc2626]" />}
+                aria-label="Delete selected element"
+                title="Delete Selected (Del)"
+              />
+            )}
 
             <IconButton
               variant="secondary"
@@ -1251,7 +1639,7 @@ export default function Whiteboard() {
               onClick={handleDownload}
               icon={<Download className="w-3.5 h-3.5 text-[#1d1b2e]" />}
               aria-label="Download PNG"
-              title="Download PNG"
+              title="Download Fitted PNG"
             />
           </div>
         </div>
@@ -1262,7 +1650,7 @@ export default function Whiteboard() {
           <span>Doubt Spotlight Active: Drag a rectangle over the exact step you are confused about.</span>
           <button
             type="button"
-            onClick={() => setTool("pen")}
+            onClick={() => setTool("select")}
             className="text-[11px] underline text-[#5b5670] hover:text-[#1d1b2e]"
           >
             Cancel
@@ -1270,50 +1658,73 @@ export default function Whiteboard() {
         </div>
       )}
 
-      {/* Drawing Canvas */}
+      {/* Interactive Vector Drawing Canvas */}
       <div
-        className={`relative w-full rounded-2xl overflow-hidden border-2 border-[#1d1b2e] shadow-[0_3px_0_#1d1b2e] bg-[#fffdf7] ${
-          tool === "text" ? "cursor-text" : tool === "doubt" ? "cursor-zoom-in" : "cursor-crosshair"
-        }`}
+        ref={canvasWrapperRef}
+        className={`relative w-full rounded-2xl overflow-hidden border-2 border-[#1d1b2e] shadow-[0_3px_0_#1d1b2e] bg-[#fffdf7] ${canvasCursor}`}
       >
         <canvas
           ref={canvasRef}
-          onMouseDown={startDrawing}
-          onMouseMove={draw}
-          onMouseUp={stopDrawing}
-          onMouseLeave={stopDrawing}
-          onTouchStart={startDrawing}
-          onTouchMove={draw}
-          onTouchEnd={stopDrawing}
-          className={`w-full block touch-none ${isExpanded ? "h-[540px]" : "h-[420px]"}`}
+          onMouseDown={handlePointerDown}
+          onMouseMove={handlePointerMove}
+          onMouseUp={handlePointerUp}
+          onMouseLeave={handlePointerUp}
+          onDoubleClick={handleDoubleClick}
+          onTouchStart={handlePointerDown}
+          onTouchMove={handlePointerMove}
+          onTouchEnd={handlePointerUp}
+          onWheel={handleWheel}
+          className={`w-full block touch-none ${isExpanded ? "h-[560px]" : "h-[460px]"}`}
         />
 
-        {/* Inline Floating Text Input */}
-        {textInputPos && (
+        {/* Empty-State Starter Example Prompts Overlay */}
+        {elements.length === 0 && !legacyBgImage && !teachLoading && !textEditor && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
+            <div className="pointer-events-auto max-w-xl rounded-2xl bg-[#fffdf7]/92 backdrop-blur-sm border-2 border-[#1d1b2e] p-4 shadow-[0_4px_0_#1d1b2e] space-y-2.5">
+              <div className="text-xs font-display font-bold text-[#1d1b2e]">
+                Start drawing or generate an interactive diagram with AI
+              </div>
+              <div className="flex flex-wrap justify-center gap-1.5">
+                {EXAMPLE_PROMPTS.map((example) => (
+                  <button
+                    key={example}
+                    type="button"
+                    onClick={() => handleTeachOnBoard(example)}
+                    className="px-2.5 py-1.5 rounded-xl bg-[#fff1c2] hover:bg-[#ffc53d] border border-[#1d1b2e] text-[11px] font-bold text-[#1d1b2e] transition-colors cursor-pointer"
+                  >
+                    {example}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Floating Text Input (New Text or Double-Click Edit) */}
+        {textEditor && (
           <div
             style={{
-              left: Math.max(8, textInputPos.x),
-              top: Math.max(8, textInputPos.y - 14),
+              left: Math.max(8, Math.min(canvasSize.w - 250, textEditor.screenX)),
+              top: Math.max(8, Math.min(canvasSize.h - 48, textEditor.screenY - 14)),
             }}
             className="absolute z-20 flex items-center gap-1 bg-[#fffdf7] p-1 rounded-xl border-2 border-[#1d1b2e] shadow-[0_3px_0_#1d1b2e]"
           >
             <input
               type="text"
               autoFocus
-              value={textValue}
-              onChange={(e) => setTextValue(e.target.value)}
+              value={textEditor.value}
+              onChange={(e) =>
+                setTextEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))
+              }
               onKeyDown={(e) => {
-                if (e.key === "Enter") commitTextToCanvas();
-                if (e.key === "Escape") {
-                  setTextInputPos(null);
-                  setTextValue("");
-                }
+                if (e.key === "Enter") commitTextEditor();
+                if (e.key === "Escape") setTextEditor(null);
               }}
-              placeholder="Type math/label & Enter..."
-              className="px-2 py-1 text-xs font-bold text-[#1d1b2e] bg-transparent focus:outline-none w-44"
+              placeholder={textEditor.mode === "edit" ? "Edit label & Enter..." : "Type label & Enter..."}
+              className="px-2 py-1 text-xs font-bold text-[#1d1b2e] bg-transparent focus:outline-none w-48"
             />
-            <Button size="sm" variant="brand" onClick={commitTextToCanvas}>
-              Add
+            <Button size="sm" variant="brand" onClick={commitTextEditor}>
+              {textEditor.mode === "edit" ? "Update" : "Add"}
             </Button>
           </div>
         )}
@@ -1331,7 +1742,7 @@ export default function Whiteboard() {
               variant="brand"
               onClick={() => {
                 setShowReviewModal(true);
-                handleAIReview("hint");
+                void handleAIReview("hint");
               }}
             >
               Get Hint
@@ -1353,7 +1764,7 @@ export default function Whiteboard() {
         </div>
       )}
 
-      {/* Active Visual Lesson Steps Panel (when Teach on Board ran) */}
+      {/* Active Visual Lesson Steps Panel */}
       {activeLesson && (
         <div className="p-4 rounded-2xl bg-[#fff7e8] border-2 border-[#1d1b2e] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1435,7 +1846,7 @@ export default function Whiteboard() {
         </div>
 
         <span className="font-mono text-[10px] text-[#5b5670] font-bold">
-          High-DPI 2x &bull; Ctrl+Z Undo &bull; Vision Socratic Loop Active
+          Double-click to edit &bull; Space+Drag to pan &bull; Ctrl+Z Undo &bull; Del Remove
         </span>
       </div>
 
@@ -1463,7 +1874,6 @@ export default function Whiteboard() {
             />
           </div>
 
-          {/* 4-Mode Selector (Hint, Verify, Explain, OCR) */}
           <div className="flex items-center gap-2 flex-wrap">
             {(
               [
@@ -1490,20 +1900,19 @@ export default function Whiteboard() {
             ))}
           </div>
 
-          {/* Context Input */}
           <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
             <input
               type="text"
               placeholder="Ask a follow-up or describe what you drew on the board..."
               value={userPrompt}
               onChange={(e) => setUserPrompt(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleAIReview()}
+              onKeyDown={(e) => e.key === "Enter" && void handleAIReview()}
               className="flex-1 min-w-0 px-4 py-2 rounded-xl bg-[#fffdf7] border-2 border-[#1d1b2e] text-xs text-[#1d1b2e] font-medium focus:outline-none shadow-[0_2px_0_#1d1b2e]"
             />
             <Button
               variant="brand"
               size="sm"
-              onClick={() => handleAIReview()}
+              onClick={() => void handleAIReview()}
               loading={reviewLoading}
               icon={<RefreshCw className="w-3.5 h-3.5" />}
             >
@@ -1515,7 +1924,7 @@ export default function Whiteboard() {
             <div className="p-6 text-center space-y-2 rounded-2xl bg-[#fff1c2] border-2 border-[#1d1b2e]">
               <Loader2 className="w-6 h-6 animate-spin text-[#1d1b2e] mx-auto" />
               <p className="text-xs text-[#5b5670] font-bold">
-                Scanning canvas with Groq Vision &amp; synthesizing Socratic feedback...
+                Scanning canvas with Vision AI &amp; synthesizing Socratic feedback...
               </p>
             </div>
           )}
@@ -1649,13 +2058,13 @@ export default function Whiteboard() {
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <Button variant="secondary" size="sm" onClick={() => loadSavedBoard(s.id)}>
+                    <Button variant="secondary" size="sm" onClick={() => void loadSavedBoard(s.id)}>
                       Load
                     </Button>
                     <IconButton
                       variant="ghost"
                       size="sm"
-                      onClick={() => deleteSavedBoard(s.id)}
+                      onClick={() => void deleteSavedBoard(s.id)}
                       icon={<Trash2 className="w-3.5 h-3.5 text-[#5b5670] hover:text-[#dc2626]" />}
                       aria-label="Delete saved session"
                     />

@@ -66,6 +66,7 @@ class WhiteboardReviewRequest(BaseModel):
 class WhiteboardTeachRequest(BaseModel):
     prompt: str
     depth: str = "normal"
+    provider: Optional[str] = "auto"
     image_base64: Optional[str] = None
     user_id: Optional[str] = None
 
@@ -305,137 +306,10 @@ async def review_whiteboard(
         }
 
 
-def _build_fallback_lesson(prompt: str, depth: str) -> Dict[str, Any]:
-    """Generate clean structured visual draw commands & steps when AI is offline."""
-    lower = prompt.lower()
-    if any(k in lower for k in ("cpu", "processor", "alu", "control unit", "computer architecture", "von neumann")):
-        return {
-            "detected_topic": "CPU Architecture (Von Neumann Model)",
-            "title": "CPU Architecture & Execution Cycle",
-            "spoken_explanation": (
-                "Inside the CPU, the Control Unit fetches and decodes instructions, "
-                "the ALU performs arithmetic and logic operations, and Registers hold fast temporary operands, "
-                "communicating with Main Memory and Input/Output devices over system buses."
-            ),
-            "steps": [
-                {"step_number": 1, "title": "Control Unit (CU)", "formula": "Fetch -> Decode -> Execute", "explanation": "Directs instruction timing and coordinates signals across the CPU."},
-                {"step_number": 2, "title": "ALU & Registers", "formula": "PC, IR, ACC, MAR, MDR", "explanation": "Performs math/logic operations using high-speed register storage."},
-                {"step_number": 3, "title": "Memory & System Bus", "formula": "Data / Address / Control Bus", "explanation": "Transfers instructions and results between CPU, RAM, and I/O."},
-            ],
-            "draw_commands": [
-                {"type": "text", "x": 6, "y": 8, "text": "CPU Block Diagram (Von Neumann Architecture)", "color": "#1d1b2e"},
-                {"type": "rect", "x": 8, "y": 18, "w": 52, "h": 68, "color": "#7B5CF0"},
-                {"type": "text", "x": 11, "y": 23, "text": "Central Processing Unit (CPU)", "color": "#7B5CF0"},
-                {"type": "rect", "x": 12, "y": 30, "w": 20, "h": 22, "color": "#ffc53d"},
-                {"type": "text", "x": 22, "y": 41, "text": "Control Unit", "align": "center", "color": "#1d1b2e"},
-                {"type": "rect", "x": 36, "y": 30, "w": 20, "h": 22, "color": "#2fb27a"},
-                {"type": "text", "x": 46, "y": 41, "text": "ALU", "align": "center", "color": "#1d1b2e"},
-                {"type": "rect", "x": 12, "y": 60, "w": 44, "h": 18, "color": "#38bdf8"},
-                {"type": "text", "x": 34, "y": 69, "text": "Registers (PC / IR / ACC / MAR)", "align": "center", "color": "#1d1b2e"},
-                {"type": "arrow", "x1": 32, "y1": 41, "x2": 36, "y2": 41, "color": "#dc2626"},
-                {"type": "arrow", "x1": 22, "y1": 52, "x2": 22, "y2": 60, "color": "#1d1b2e"},
-                {"type": "arrow", "x1": 46, "y1": 52, "x2": 46, "y2": 60, "color": "#1d1b2e"},
-                {"type": "rect", "x": 70, "y": 20, "w": 24, "h": 26, "color": "#1d1b2e"},
-                {"type": "text", "x": 82, "y": 33, "text": "Main Memory (RAM)", "align": "center", "color": "#1d1b2e"},
-                {"type": "rect", "x": 70, "y": 58, "w": 24, "h": 24, "color": "#dc2626"},
-                {"type": "text", "x": 82, "y": 70, "text": "Input / Output (I/O)", "align": "center", "color": "#dc2626"},
-                {"type": "arrow", "x1": 60, "y1": 33, "x2": 70, "y2": 33, "color": "#dc2626"},
-                {"type": "arrow", "x1": 60, "y1": 70, "x2": 70, "y2": 70, "color": "#1d1b2e"},
-                {"type": "text", "x": 65, "y": 28, "text": "Bus", "align": "center", "color": "#dc2626"},
-            ],
-        }
-
-    if any(k in lower for k in ("parabola", "quadratic", "graph", "curve", "x^2", "sine", "plot", "function")):
-        pts = []
-        for i in range(-10, 11):
-            nx = 30 + (i + 10) * 1.4
-            ny = 68 - (100 - i * i) * 0.42
-            pts.append([round(nx, 1), round(ny, 1)])
-        return {
-            "detected_topic": "Function Graph & Curve Analysis",
-            "title": f"Visual Lesson: {prompt[:48]}",
-            "spoken_explanation": (
-                "Let us sketch the coordinate axes first, mark the vertex and intercepts, "
-                "and trace how the output changes across positive and negative values."
-            ),
-            "steps": [
-                {"step_number": 1, "title": "Set up X/Y Coordinate Axes", "formula": "y = f(x)", "explanation": "Draw orthogonal axes intersecting at the origin (0, 0)."},
-                {"step_number": 2, "title": "Plot Vertex & Key Points", "formula": "dx/dy = 0 at vertex", "explanation": "Identify symmetry around the turning point before sketching."},
-                {"step_number": 3, "title": "Trace & Verify Behaviour", "formula": "Check domain and range", "explanation": "Confirm the curve opens smoothly and intercepts match."},
-            ],
-            "draw_commands": [
-                {"type": "text", "x": 8, "y": 10, "text": f"Topic: {prompt[:42]}", "color": "#1d1b2e"},
-                {"type": "line", "x1": 15, "y1": 55, "x2": 72, "y2": 55, "color": "#1d1b2e"},
-                {"type": "line", "x1": 44, "y1": 18, "x2": 44, "y2": 88, "color": "#1d1b2e"},
-                {"type": "text", "x": 73, "y": 54, "text": "x", "color": "#1d1b2e"},
-                {"type": "text", "x": 46, "y": 18, "text": "y", "color": "#1d1b2e"},
-                {"type": "curve", "points": pts, "color": "#7B5CF0"},
-                {"type": "circle", "cx": 44, "cy": 26, "r": 2.2, "color": "#dc2626"},
-                {"type": "text", "x": 48, "y": 24, "text": "Vertex / Turning Pt", "color": "#dc2626"},
-                {"type": "rect", "x": 74, "y": 20, "w": 22, "h": 26, "color": "#2fb27a"},
-                {"type": "text", "x": 76, "y": 29, "text": f"Mode: {depth.upper()}", "color": "#1d1b2e"},
-                {"type": "text", "x": 76, "y": 38, "text": "Check symmetry", "color": "#2fb27a"},
-            ],
-        }
-
-    return {
-        "detected_topic": prompt[:40].strip() or "Concept Breakdown",
-        "title": f"Visual Board: {prompt[:48]}",
-        "spoken_explanation": (
-            f"Let us break down {prompt} visually in three connected blocks: "
-            "first the core inputs or assumptions, second the transformation mechanism, and third the verified output."
-        ),
-        "steps": [
-            {"step_number": 1, "title": "Identify Core Inputs & Entities", "formula": "Inputs / Given State", "explanation": "Write down the known variables, definitions, or starting conditions."},
-            {"step_number": 2, "title": "Apply Governing Rule / Mechanism", "formula": "Process / Equation", "explanation": "Connect how each component transforms the state step by step."},
-            {"step_number": 3, "title": "Verify Output & Edge Cases", "formula": "Result & Units Check", "explanation": "Sanity-check boundary values and write the final conclusion."},
-        ],
-        "draw_commands": [
-            {"type": "text", "x": 8, "y": 11, "text": f"Visual Guide ({depth.upper()}): {prompt[:42]}", "color": "#1d1b2e"},
-            {"type": "rect", "x": 8, "y": 24, "w": 24, "h": 22, "color": "#1d1b2e"},
-            {"type": "text", "x": 10, "y": 34, "text": "1. Core Inputs", "color": "#1d1b2e"},
-            {"type": "arrow", "x1": 32, "y1": 35, "x2": 39, "y2": 35, "color": "#dc2626"},
-            {"type": "rect", "x": 39, "y": 24, "w": 26, "h": 22, "color": "#7B5CF0"},
-            {"type": "text", "x": 41, "y": 34, "text": "2. Mechanism / Rule", "color": "#7B5CF0"},
-            {"type": "arrow", "x1": 65, "y1": 35, "x2": 72, "y2": 35, "color": "#2fb27a"},
-            {"type": "rect", "x": 72, "y": 24, "w": 22, "h": 22, "color": "#2fb27a"},
-            {"type": "text", "x": 74, "y": 34, "text": "3. Verified Output", "color": "#2fb27a"},
-            {"type": "rect", "x": 8, "y": 58, "w": 86, "h": 26, "color": "#ffc53d"},
-            {"type": "text", "x": 11, "y": 67, "text": "Your Turn: Circle any box with Ask Doubt or write Step 1 below.", "color": "#1d1b2e"},
-        ],
-    }
-
-
-def _extract_lesson_json(raw: str) -> Dict[str, Any]:
-    """Extract and normalize visual lesson JSON even if wrapped in prose or markdown fences."""
-    cleaned = (raw or "").strip()
-    if "```json" in cleaned:
-        cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
-    elif "```" in cleaned:
-        cleaned = cleaned.split("```", 1)[1].split("```", 1)[0].strip()
-
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-
-    lesson = json.loads(cleaned)
-    if not isinstance(lesson, dict) or not isinstance(lesson.get("draw_commands"), list):
-        raise ValueError("Invalid visual lesson payload")
-
-    # Normalize synonym keys (width/height -> w/h) so LLM drawings always fit cleanly
-    normalized_cmds = []
-    for cmd in lesson["draw_commands"]:
-        if not isinstance(cmd, dict):
-            continue
-        item = dict(cmd)
-        if "width" in item and "w" not in item:
-            item["w"] = item.pop("width")
-        if "height" in item and "h" not in item:
-            item["h"] = item.pop("height")
-        normalized_cmds.append(item)
-    lesson["draw_commands"] = normalized_cmds
-    return lesson
+def _extract_lesson_json(raw: str, fallback_topic: str = "Diagram") -> Dict[str, Any]:
+    """Safely extracts & validates structured whiteboard diagram JSON via Pydantic."""
+    from app.engines.whiteboard_diagram import parse_and_validate_diagram_json
+    return parse_and_validate_diagram_json(raw, fallback_topic)
 
 
 @router.post("/teach")
@@ -444,63 +318,112 @@ async def teach_on_whiteboard(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """
-    ChatTutor / HeyTutor-inspired visual whiteboard lesson endpoint.
-    Generates step-by-step explanations + normalized canvas draw primitives (0..100).
+    Structured AI-to-Whiteboard Diagram Generator.
+    Uses Gemini (primary) -> Groq (fallback) via Central Dual-AI Router,
+    validates nodes/edges/groups JSON strictly, and returns editable diagram geometry.
+    Never fabricates fake diagrams when AI fails.
     """
     effective_user_id = _resolve_auth_user_id(current_user)
     topic_prompt = (req.prompt or "").strip()
     if not topic_prompt:
-        raise HTTPException(status_code=400, detail="Please enter a topic or problem to teach on the board.")
+        raise HTTPException(status_code=400, detail="Please enter a topic or diagram prompt to generate on the board.")
 
     depth = req.depth.lower() if req.depth in ("new", "normal", "revision") else "normal"
     system_prompt = (
-        "You are ANVIX, an interactive visual AI whiteboard teacher (combining ChatTutor and Accelute). "
-        f"Prepare a visual whiteboard lesson at '{depth}' depth for: {topic_prompt}\n"
-        "Respond strictly with valid JSON (no markdown prose) matching this schema:\n"
+        "You are ANVIX, an interactive visual AI whiteboard architect and STEM teacher. "
+        f"Design a clear, well-spaced visual diagram at '{depth}' depth for: {topic_prompt}\n"
+        "Respond strictly with valid JSON (no markdown fences, no commentary) using this schema:\n"
         "{\n"
+        '  "diagram_type": "flowchart" | "mindmap" | "architecture" | "technical" | "concept_map" | "process" | "database" | "ai_system",\n'
         '  "detected_topic": "Short subject name",\n'
         '  "title": "Concise board title",\n'
-        '  "spoken_explanation": "2 crisp spoken sentences explaining the diagram",\n'
+        '  "spoken_explanation": "2 clear sentences explaining how the components connect",\n'
         '  "steps": [\n'
-        '    {"step_number": 1, "title": "Step heading", "formula": "Key formula or rule", "explanation": "1 concise sentence"}\n'
+        '    {"step_number": 1, "title": "Step heading", "formula": "Optional formula or rule", "explanation": "1 concise sentence"}\n'
         "  ],\n"
-        '  "draw_commands": [\n'
-        '    {"type": "text", "x": 6, "y": 10, "text": "Diagram Title", "align": "left", "color": "#1d1b2e"},\n'
-        '    {"type": "rect", "x": 10, "y": 24, "w": 25, "h": 18, "color": "#7B5CF0"},\n'
-        '    {"type": "text", "x": 22.5, "y": 33, "text": "Box Label", "align": "center", "color": "#1d1b2e"},\n'
-        '    {"type": "circle", "cx": 50, "cy": 50, "r": 12, "color": "#2fb27a"},\n'
-        '    {"type": "line", "x1": 10, "y1": 70, "x2": 90, "y2": 70, "color": "#1d1b2e"},\n'
-        '    {"type": "arrow", "x1": 35, "y1": 33, "x2": 48, "y2": 33, "color": "#dc2626"},\n'
-        '    {"type": "curve", "points": [[20,60],[35,45],[50,35],[65,45],[80,60]], "color": "#7B5CF0"}\n'
+        '  "groups": [\n'
+        '    {"id": "grp_1", "label": "Optional Subsystem Name", "x": 40, "y": 80, "width": 420, "height": 260, "color": "#7B5CF0"}\n'
+        "  ],\n"
+        '  "nodes": [\n'
+        '    {"id": "n1", "type": "pill" | "box" | "rounded" | "diamond" | "circle" | "database" | "model", "label": "Node Title", "x": 80, "y": 140, "width": 175, "height": 68, "color": "#7B5CF0"}\n'
+        "  ],\n"
+        '  "edges": [\n'
+        '    {"id": "e1", "source": "n1", "target": "n2", "label": "optional flow label", "color": "#1d1b2e", "style": "solid"}\n'
         "  ]\n"
         "}\n"
-        "Include 3 concise steps and 8-16 clean draw_commands tailored specifically to the topic. "
-        "All coordinates (x, y, w, h, x1, y1, x2, y2, cx, cy, r, points) MUST be numbers between 4 and 94 (percentage of board width/height). "
-        "Keep text inside boxes centered using align='center' at box center (x + w/2, y + h/2)."
+        "Rules:\n"
+        "- Generate 5 to 10 meaningful, non-overlapping nodes and valid edges referencing exact node ids.\n"
+        "- Coordinate space is 1000 x 620 pixels: keep nodes spaced out inside x=[40..780], y=[80..520] so nothing overlaps.\n"
+        "- For mindmaps: put the central topic node in the center and branch 5-7 concept nodes radially.\n"
+        "- For flowcharts/processes: show clear start -> steps -> decision (diamond) -> outputs.\n"
+        "- For databases/architecture/AI systems: include distinct data/storage (database), compute/model, and API/user nodes.\n"
+        "- Colors must be legible dark/accent hex codes (#1d1b2e, #7B5CF0, #2fb27a, #d97706, #dc2626, #0284c7), never white."
     )
 
-    lesson = None
-    try:
-        import anyio
-        from app.services.ai_gateway import chat_completion
+    import anyio
+    from app.services.ai.errors import AIErrorCode, AIProviderError
+    from app.services.ai_gateway import chat_completion_with_meta
 
-        user_msg = f"Create a custom visual whiteboard diagram and step-by-step explanation for: {topic_prompt}"
-        raw_reply = await anyio.to_thread.run_sync(
-            lambda: chat_completion(
-                messages=[{"role": "user", "content": user_msg}],
+    user_msg = f"Generate a complete editable whiteboard diagram JSON for: {topic_prompt}"
+
+    async def _call_ai(use_cache: bool, extra_instruction: str = "") -> tuple[str, Dict[str, Any]]:
+        msg = user_msg if not extra_instruction else f"{user_msg}\n\n{extra_instruction}"
+        ai_res = await anyio.to_thread.run_sync(
+            lambda: chat_completion_with_meta(
+                messages=[{"role": "user", "content": msg}],
                 system_prompt=system_prompt,
+                provider=req.provider or "auto",
                 temperature=0.25,
                 max_tokens=3200,
                 raise_on_offline=True,
                 task_type="whiteboard",
+                use_cache=use_cache,
             )
         )
-        lesson = _extract_lesson_json(raw_reply)
-    except Exception:
-        lesson = None
+        return ai_res["content"], {k: v for k, v in ai_res.items() if k != "content"}
 
-    if lesson is None:
-        lesson = _build_fallback_lesson(topic_prompt, depth)
+    lesson = None
+    ai_meta: Dict[str, Any] = {}
+    try:
+        raw_reply, ai_meta = await _call_ai(use_cache=True)
+        try:
+            lesson = _extract_lesson_json(raw_reply, topic_prompt)
+        except Exception:
+            # Retry once without cache if AI returned malformed/truncated JSON
+            raw_retry, ai_meta = await _call_ai(
+                use_cache=False,
+                extra_instruction="Previous output had invalid JSON. Return ONLY valid raw JSON with 'nodes' (>=4) and 'edges'.",
+            )
+            lesson = _extract_lesson_json(raw_retry, topic_prompt)
+    except AIProviderError as err:
+        status_map = {
+            AIErrorCode.RATE_LIMITED: 429,
+            AIErrorCode.QUOTA_EXHAUSTED: 429,
+            AIErrorCode.API_TIMEOUT: 504,
+            AIErrorCode.API_KEY_MISSING: 503,
+            AIErrorCode.INVALID_API_KEY: 400,
+        }
+        raise HTTPException(
+            status_code=status_map.get(err.code, 502),
+            detail={
+                "error": err.code,
+                "message": err.message,
+                "provider": err.provider,
+                "model": err.model,
+                "retryable": err.retryable,
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "INVALID_DIAGRAM_OUTPUT",
+                "message": f"AI generated invalid diagram structure: {str(e)[:180]}. Click Retry to regenerate.",
+                "retryable": True,
+            },
+        )
 
     try:
         from app.engines import learning_twin
@@ -516,6 +439,7 @@ async def teach_on_whiteboard(
     return {
         "success": True,
         "depth": depth,
+        "ai_meta": ai_meta,
         "lesson": lesson,
     }
 
